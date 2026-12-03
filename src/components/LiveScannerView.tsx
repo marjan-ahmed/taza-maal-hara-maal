@@ -21,8 +21,13 @@ import { PRODUCE_CATALOG, getProduceById } from '../data/produceCatalog';
 import { logScanRecord, updateScanFeedback } from '../lib/firebase';
 import {
   LiveObjectTracker,
+  buildAdaptiveColorModel,
   detectProduceBlobsFromImageData,
+  estimateCameraShift,
+  extractLumaBuffer,
   getVisualProfile,
+  type AdaptiveColorModel,
+  type AiAnchorCircle,
   type TrackedLiveObject,
 } from '../lib/liveProduceDetector';
 import type { InspectionResult, ProduceItem, ToneMode } from '../types/produce';
@@ -37,7 +42,8 @@ interface LiveScannerViewProps {
 
 const SAMPLE_W = 96;
 const SAMPLE_H = 72;
-const AI_BACKGROUND_INTERVAL_MS = 2800;
+const AI_BACKGROUND_INTERVAL_MS = 2100;
+const AI_PAN_REFRESH_INTERVAL_MS = 1300;
 const FIRESTORE_LOG_THROTTLE_MS = 15000;
 
 export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
@@ -65,6 +71,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
   const [uploadedPreviewUrl, setUploadedPreviewUrl] = useState<string | null>(null);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const bottomHudRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -77,10 +84,28 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
   const lastLoggedProduceRef = useRef<string>('');
   const selectionVersionRef = useRef<number>(0);
 
-  // Refs synced for the 60fps requestAnimationFrame loop (zero React re-render bottleneck)
+  // Optical flow + capture motion compensation refs (zero React re-renders)
+  const prevLumaRef = useRef<Uint8Array | null>(null);
+  const currLumaRef = useRef<Uint8Array | null>(null);
+  const latestSampleRgbaRef = useRef<Uint8ClampedArray | null>(null);
+  const cumPanXRef = useRef<number>(0);
+  const cumPanYRef = useRef<number>(0);
+  const lastAiCapturePanXRef = useRef<number>(0);
+  const lastAiCapturePanYRef = useRef<number>(0);
+  const avgLumaRef = useRef<number>(0);
+  const consecutiveUncertainRef = useRef<number>(0);
+  const aiAdaptiveModelRef = useRef<AdaptiveColorModel | undefined>(undefined);
+  const aiAnchorReceivedAtRef = useRef<number>(0);
+  const uploadedMetaRef = useRef<{
+    sampleRgba: Uint8ClampedArray | null;
+    mediaW: number;
+    mediaH: number;
+  } | null>(null);
+
+  // Refs synced for the 60fps requestAnimationFrame loop
   const selectedIdRef = useRef<string>(selectedId);
   const aiLockedProduceIdRef = useRef<string | undefined>(undefined);
-  const aiGuardrailStatusRef = useRef<'ok' | 'different_produce' | 'not_produce'>('ok');
+  const aiGuardrailStatusRef = useRef<'ok' | 'different_produce' | 'not_produce' | 'uncertain'>('ok');
   const aiResultRef = useRef<InspectionResult | null>(null);
   const liveAutoRef = useRef<boolean>(liveAutoEnabled);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -153,15 +178,25 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       const ox = (vw - rw) / 2;
       const oy = (vh - rh) / 2;
       const minRendered = Math.min(rw, rh);
-      const maxR = Math.min(vw, vh) * 0.3;
+      const maxR = Math.min(vw, vh) * 0.24;
+
+      const bottomHudHeight = bottomHudRef.current?.offsetHeight || 110;
+      const topSafeY = 104; // Clears header bar + top status pill completely
+      const bottomSafeY = Math.max(topSafeY + 60, vh - bottomHudHeight - 12);
+      const placedBadges: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+      const overlapsPlaced = (bx: number, by: number, bw: number, bh: number) =>
+        placedBadges.some(
+          (p) => bx < p.x + p.w + 6 && bx + bw + 6 > p.x && by < p.y + p.h + 4 && by + bh + 4 > p.y
+        );
 
       for (const track of tracks) {
         const cx = ox + track.nx * rw;
         const cy = oy + track.ny * rh;
-        const r = Math.min(maxR, Math.max(24, track.nr * minRendered));
+        const r = Math.min(maxR, Math.max(22, track.nr * minRendered));
 
-        // Skip items outside visible camera safe zone (under top/bottom HUD)
-        if (cx < 12 || cx > vw - 12 || cy < 58 || cy > vh - 96) {
+        // Skip circles whose center falls under top/bottom HUD zones
+        if (cx < 14 || cx > vw - 14 || cy < topSafeY || cy > bottomSafeY) {
           continue;
         }
 
@@ -169,21 +204,21 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         ctx.save();
         ctx.beginPath();
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(34, 197, 94, 0.28)';
-        ctx.lineWidth = 10;
+        ctx.strokeStyle = 'rgba(34, 197, 94, 0.26)';
+        ctx.lineWidth = 9;
         ctx.stroke();
 
         // Crisp primary green round border
         ctx.beginPath();
         ctx.arc(cx, cy, r, 0, Math.PI * 2);
         ctx.strokeStyle = '#22C55E';
-        ctx.lineWidth = 3.5;
+        ctx.lineWidth = 3.2;
         ctx.stroke();
 
         // Highway-cam precision corner tick marks on 4 cardinal points of the circle
         ctx.strokeStyle = '#86EFAC';
-        ctx.lineWidth = 2.5;
-        const tick = 7;
+        ctx.lineWidth = 2.2;
+        const tick = 6;
         const cardinals = [
           [cx, cy - r - 2, cx, cy - r + tick],
           [cx, cy + r + 2, cx, cy + r - tick],
@@ -197,28 +232,43 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         }
         ctx.stroke();
 
-        // Label badge perched above the circle
+        // Non-overlapping label badge
         const badgeText = `✓ ${activeLabel} · ${track.qualityScore}%`;
-        ctx.font = '600 12px "Plus Jakarta Sans", system-ui, sans-serif';
+        ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
         const metrics = ctx.measureText(badgeText);
-        const padX = 8;
+        const padX = 7;
         const boxW = metrics.width + padX * 2;
-        const boxH = 22;
+        const boxH = 20;
         const boxX = Math.max(8, Math.min(vw - boxW - 8, cx - boxW / 2));
-        const boxY = Math.max(60, cy - r - boxH - 8);
 
-        ctx.fillStyle = '#157A42';
-        if (typeof ctx.roundRect === 'function') {
-          ctx.beginPath();
-          ctx.roundRect(boxX, boxY, boxW, boxH, 6);
-          ctx.fill();
-        } else {
-          ctx.fillRect(boxX, boxY, boxW, boxH);
+        const aboveY = Math.max(topSafeY - 2, cy - r - boxH - 6);
+        const belowY = Math.min(bottomSafeY - boxH - 2, cy + r + 6);
+        const centerTopY = Math.max(topSafeY - 2, cy - boxH / 2);
+
+        let chosenY: number | null = null;
+        if (aboveY >= topSafeY - 2 && !overlapsPlaced(boxX, aboveY, boxW, boxH)) {
+          chosenY = aboveY;
+        } else if (belowY <= bottomSafeY - boxH - 2 && !overlapsPlaced(boxX, belowY, boxW, boxH)) {
+          chosenY = belowY;
+        } else if (!overlapsPlaced(boxX, centerTopY, boxW, boxH)) {
+          chosenY = centerTopY;
         }
 
-        ctx.fillStyle = '#FFFFFF';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(badgeText, boxX + padX, boxY + boxH / 2 + 0.5);
+        if (chosenY !== null) {
+          placedBadges.push({ x: boxX, y: chosenY, w: boxW, h: boxH });
+          ctx.fillStyle = 'rgba(21, 122, 66, 0.94)';
+          if (typeof ctx.roundRect === 'function') {
+            ctx.beginPath();
+            ctx.roundRect(boxX, chosenY, boxW, boxH, 6);
+            ctx.fill();
+          } else {
+            ctx.fillRect(boxX, chosenY, boxW, boxH);
+          }
+
+          ctx.fillStyle = '#FFFFFF';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badgeText, boxX + padX, chosenY + boxH / 2 + 0.5);
+        }
         ctx.restore();
       }
     },
@@ -230,7 +280,14 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       stopStream();
       trackerRef.current.reset();
       aiLockedProduceIdRef.current = undefined;
+      aiAdaptiveModelRef.current = undefined;
+      aiAnchorReceivedAtRef.current = 0;
       aiGuardrailStatusRef.current = 'ok';
+      consecutiveUncertainRef.current = 0;
+      prevLumaRef.current = null;
+      currLumaRef.current = null;
+      cumPanXRef.current = 0;
+      cumPanYRef.current = 0;
       setLiveCount(0);
       setErrorMsg(null);
       setCameraState('starting');
@@ -243,14 +300,27 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: targetFacing },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          },
-          audio: false,
-        });
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: targetFacing },
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+            },
+            audio: false,
+          });
+        } catch (constraintErr) {
+          const errName = constraintErr instanceof DOMException ? constraintErr.name : '';
+          if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError' || errName === 'SecurityError') {
+            throw constraintErr;
+          }
+          // Fallback to basic video constraints for webcams/devices rejecting ideal constraints
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
 
         streamRef.current = stream;
         if (videoRef.current) {
@@ -265,10 +335,19 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         }
         setCameraState('live');
       } catch (err) {
-        console.error('Camera start error:', err);
+        const errName = err instanceof DOMException ? err.name : '';
+        const errText = err instanceof Error ? err.message : '';
+        const isPermissionIssue =
+          errName === 'NotAllowedError' ||
+          errName === 'PermissionDeniedError' ||
+          errName === 'SecurityError' ||
+          /permission|denied/i.test(errText);
+
         setCameraState('denied');
         setErrorMsg(
-          'Camera permission was blocked or no camera was detected. You can still upload or snap a photo below.'
+          isPermissionIssue
+            ? 'Camera permission is blocked in this preview or browser. Allow camera access in browser site settings, open the app directly on your phone, or snap/upload a photo below.'
+            : 'No live camera stream was available on this device. You can still upload or snap a photo below.'
         );
       }
     },
@@ -311,7 +390,19 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
   };
 
   const runVisionInspection = useCallback(
-    async (base64Image: string, mimeType = 'image/jpeg', forceLog = false) => {
+    async (
+      base64Image: string,
+      mimeType = 'image/jpeg',
+      forceLog = false,
+      captureMeta?: {
+        panX: number;
+        panY: number;
+        sampleRgba: Uint8ClampedArray | null;
+        mediaW?: number;
+        mediaH?: number;
+        mode?: 'cover' | 'contain';
+      }
+    ) => {
       if (inFlightRef.current) return;
       inFlightRef.current = true;
       const callSelectionVersion = selectionVersionRef.current;
@@ -353,20 +444,118 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         }
 
         const parsed = data as InspectionResult;
+
+        if (parsed.matchStatus === 'uncertain') {
+          consecutiveUncertainRef.current += 1;
+          // Suppress dark-frame flash during initial camera auto-exposure stabilization
+          if (!forceLog && cameraState === 'live' && consecutiveUncertainRef.current < 2 && avgLumaRef.current >= 28) {
+            lastAiEndRef.current = Date.now() - (AI_BACKGROUND_INTERVAL_MS - 700);
+            return;
+          }
+        } else {
+          consecutiveUncertainRef.current = 0;
+        }
+
         aiResultRef.current = parsed;
         setResult(parsed);
+
+        const resolvedProduceId =
+          selectedIdRef.current !== 'open'
+            ? selectedIdRef.current
+            : parsed.matchedProduceId && parsed.matchedProduceId !== 'unknown'
+            ? parsed.matchedProduceId
+            : aiLockedProduceIdRef.current;
+        const resolvedProfile = getVisualProfile(resolvedProduceId);
 
         if (parsed.matchStatus === 'different_produce') {
           aiGuardrailStatusRef.current = 'different_produce';
           aiLockedProduceIdRef.current = undefined;
+          aiAdaptiveModelRef.current = undefined;
+          trackerRef.current.reset();
         } else if (parsed.matchStatus === 'not_produce') {
           aiGuardrailStatusRef.current = 'not_produce';
           aiLockedProduceIdRef.current = undefined;
+          aiAdaptiveModelRef.current = undefined;
+          trackerRef.current.reset();
+        } else if (parsed.matchStatus === 'uncertain') {
+          aiGuardrailStatusRef.current = 'uncertain';
+          trackerRef.current.reset();
         } else {
           aiGuardrailStatusRef.current = 'ok';
-          if (parsed.matchStatus === 'confirmed' && parsed.matchedProduceId !== 'unknown') {
+          if (parsed.matchedProduceId && parsed.matchedProduceId !== 'unknown') {
             aiLockedProduceIdRef.current = parsed.matchedProduceId;
           }
+
+          const rawCircles = Array.isArray(parsed.detectedCircles) ? parsed.detectedCircles : [];
+          const anchors: AiAnchorCircle[] = rawCircles.map((c) => ({
+            nx: Math.max(0.04, Math.min(0.96, c.centerX / 100)),
+            ny: Math.max(0.08, Math.min(0.92, c.centerY / 100)),
+            nr: Math.max(0.05, Math.min(0.26, (c.radiusPct || 11) / 100)),
+            qualityScore: Math.max(76, Math.min(98, Math.round(parsed.confidence || 88))),
+            qualityTag: c.reason || resolvedProfile.qualityHint,
+          }));
+
+          // Compensate for any phone pan movement that happened while AI was thinking
+          const panDeltaX = captureMeta
+            ? Math.max(-0.35, Math.min(0.35, cumPanXRef.current - captureMeta.panX))
+            : 0;
+          const panDeltaY = captureMeta
+            ? Math.max(-0.35, Math.min(0.35, cumPanYRef.current - captureMeta.panY))
+            : 0;
+
+          if (captureMeta?.sampleRgba && anchors.length > 0) {
+            aiAdaptiveModelRef.current = buildAdaptiveColorModel(
+              captureMeta.sampleRgba,
+              SAMPLE_W,
+              SAMPLE_H,
+              anchors,
+              resolvedProfile
+            );
+          }
+
+          aiAnchorReceivedAtRef.current = performance.now();
+
+          if (captureMeta?.mode === 'contain' && captureMeta.mediaW && captureMeta.mediaH) {
+            // Static uploaded photo: draw authoritative AI circles directly
+            const staticTracks: TrackedLiveObject[] = anchors.map((a, idx) => ({
+              trackId: idx + 1,
+              nx: a.nx,
+              ny: a.ny,
+              nr: a.nr,
+              vx: 0,
+              vy: 0,
+              qualityScore: a.qualityScore,
+              qualityTag: a.qualityTag,
+              source: 'ai',
+              hits: 5,
+              missed: 0,
+              lastSeenMs: performance.now(),
+              aiAnchoredAtMs: performance.now(),
+            }));
+            const labelItem = resolvedProduceId ? getProduceById(resolvedProduceId) : undefined;
+            const activeLabel = labelItem?.nameRomanUrdu || resolvedProfile.label;
+            setLiveCount(staticTracks.length);
+            drawTrackedCirclesOnCanvas(
+              staticTracks,
+              captureMeta.mediaW,
+              captureMeta.mediaH,
+              'contain',
+              activeLabel
+            );
+          } else {
+            trackerRef.current.reconcileWithAiCircles(
+              anchors,
+              panDeltaX,
+              panDeltaY,
+              performance.now()
+            );
+          }
+        }
+
+        if (captureMeta?.mode === 'contain' && parsed.matchStatus !== 'confirmed') {
+          setLiveCount(0);
+          const canvas = overlayCanvasRef.current;
+          canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
         }
 
         const now = Date.now();
@@ -390,7 +579,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         setIsInspecting(false);
       }
     },
-    [deviceId, selectedProduce, toneMode]
+    [cameraState, deviceId, drawTrackedCirclesOnCanvas, selectedProduce, toneMode]
   );
 
   const captureVideoAndInspect = useCallback(
@@ -410,13 +599,27 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       if (!ctx) return;
 
       ctx.drawImage(video, 0, 0, width, height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.74);
-      await runVisionInspection(dataUrl, 'image/jpeg', forceLog);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.76);
+
+      const panX = cumPanXRef.current;
+      const panY = cumPanYRef.current;
+      lastAiCapturePanXRef.current = panX;
+      lastAiCapturePanYRef.current = panY;
+      const sampleCopy = latestSampleRgbaRef.current
+        ? new Uint8ClampedArray(latestSampleRgbaRef.current)
+        : null;
+
+      await runVisionInspection(dataUrl, 'image/jpeg', forceLog, {
+        panX,
+        panY,
+        sampleRgba: sampleCopy,
+      });
     },
     [runVisionInspection]
   );
 
-  // TRUE 30-60 FPS REAL-TIME HIGHWAY-CAMERA LOOP + NON-BLOCKING BACKGROUND AI VERIFICATION
+  // TRUE 60 FPS REAL-TIME HIGHWAY-CAMERA LOOP:
+  // Optical flow pan tracking + AI-anchored multi-object circles + adaptive local refinement
   useEffect(() => {
     if (cameraState !== 'live') return;
 
@@ -430,12 +633,8 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
     let rafId = 0;
     let lastCountUiSync = 0;
     let lowLightFrames = 0;
-
-    const initialAiTimer = window.setTimeout(() => {
-      if (liveAutoRef.current && !inFlightRef.current) {
-        void captureVideoAndInspect(false);
-      }
-    }, 350);
+    let stableWarmupFrames = 0;
+    let initialTriggered = false;
 
     const loop = (nowMs: number) => {
       rafId = window.requestAnimationFrame(loop);
@@ -451,16 +650,36 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
 
       ctx.drawImage(video, 0, 0, SAMPLE_W, SAMPLE_H);
       const frame = ctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
+      latestSampleRgbaRef.current = frame;
 
-      // Measure brightness for low-light hint
-      let lumaSum = 0;
-      const stride = 16; // fast subsample
-      let samples = 0;
-      for (let i = 0; i < frame.length; i += stride) {
-        lumaSum += (frame[i] * 77 + frame[i + 1] * 150 + frame[i + 2] * 29) >> 8;
-        samples++;
+      const { luma, avgLuma } = extractLumaBuffer(
+        frame,
+        SAMPLE_W,
+        SAMPLE_H,
+        currLumaRef.current || undefined
+      );
+      avgLumaRef.current = avgLuma;
+
+      if (prevLumaRef.current) {
+        const { shiftNx, shiftNy } = estimateCameraShift(
+          prevLumaRef.current,
+          luma,
+          SAMPLE_W,
+          SAMPLE_H
+        );
+        cumPanXRef.current += shiftNx;
+        cumPanYRef.current += shiftNy;
+        trackerRef.current.applyCameraMotion(shiftNx, shiftNy);
       }
-      const avgLuma = lumaSum / Math.max(1, samples);
+
+      // Swap luma buffers without allocating
+      if (!prevLumaRef.current) {
+        prevLumaRef.current = new Uint8Array(luma);
+      } else {
+        prevLumaRef.current.set(luma);
+      }
+      currLumaRef.current = luma;
+
       if (avgLuma < 28) {
         lowLightFrames++;
         if (lowLightFrames === 12) setLowLightHint(true);
@@ -469,6 +688,22 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         lowLightFrames = 0;
       }
 
+      // Trigger first AI inspection only once hardware camera auto-exposure settles
+      if (!initialTriggered) {
+        if (avgLuma >= 32) {
+          stableWarmupFrames++;
+        } else {
+          stableWarmupFrames = Math.max(0, stableWarmupFrames - 1);
+        }
+        if (stableWarmupFrames >= 4 && liveAutoRef.current && !inFlightRef.current) {
+          initialTriggered = true;
+          void captureVideoAndInspect(false);
+        }
+      }
+
+      const isOpenUnconfirmed =
+        selectedIdRef.current === 'open' && !aiLockedProduceIdRef.current;
+
       const activeId =
         selectedIdRef.current !== 'open'
           ? selectedIdRef.current
@@ -476,19 +711,46 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
 
       const profile = getVisualProfile(activeId);
 
-      // If background AI explicitly flagged non-produce or wrong produce, pause green circles cleanly
-      const guardrailBlocked = aiGuardrailStatusRef.current !== 'ok';
+      // Gate out circles when AI rejected scene OR before Auto mode identifies the produce
+      const guardrailBlocked =
+        aiGuardrailStatusRef.current !== 'ok' || isOpenUnconfirmed;
+
       const rawCandidates = guardrailBlocked
         ? []
-        : detectProduceBlobsFromImageData(frame, SAMPLE_W, SAMPLE_H, profile);
+        : detectProduceBlobsFromImageData(
+            frame,
+            SAMPLE_W,
+            SAMPLE_H,
+            profile,
+            aiAdaptiveModelRef.current
+          );
 
-      const activeTracks = trackerRef.current.update(rawCandidates, nowMs);
+      // Allow spawning new local tracks only if AI hasn't anchored recently or camera panned significantly
+      const panSinceAi = Math.hypot(
+        cumPanXRef.current - lastAiCapturePanXRef.current,
+        cumPanYRef.current - lastAiCapturePanYRef.current
+      );
+      const allowNewLocal =
+        !guardrailBlocked &&
+        (aiAnchorReceivedAtRef.current === 0 ||
+          nowMs - aiAnchorReceivedAtRef.current > 1800 ||
+          panSinceAi > 0.08);
+
+      const activeTracks = guardrailBlocked
+        ? []
+        : trackerRef.current.updateWithLocalDetections(
+            rawCandidates,
+            nowMs,
+            allowNewLocal
+          );
 
       const labelItem = activeId !== 'open' ? getProduceById(activeId) : undefined;
       const activeLabel = labelItem
         ? labelItem.nameRomanUrdu
-        : aiResultRef.current?.matchedProduceId && aiResultRef.current.matchedProduceId !== 'unknown'
-        ? getProduceById(aiResultRef.current.matchedProduceId)?.nameRomanUrdu || profile.label
+        : aiResultRef.current?.matchedProduceId &&
+          aiResultRef.current.matchedProduceId !== 'unknown'
+        ? getProduceById(aiResultRef.current.matchedProduceId)?.nameRomanUrdu ||
+          profile.label
         : profile.label;
 
       drawTrackedCirclesOnCanvas(
@@ -499,18 +761,23 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         activeLabel
       );
 
-      if (nowMs - lastCountUiSync > 220) {
+      if (nowMs - lastCountUiSync > 200) {
         lastCountUiSync = nowMs;
-        setLiveCount((prev) => (prev !== activeTracks.length ? activeTracks.length : prev));
+        setLiveCount((prev) =>
+          prev !== activeTracks.length ? activeTracks.length : prev
+        );
       }
 
-      // Non-blocking periodic background AI semantic check
+      // Non-blocking periodic background AI refresh (faster when panning onto new piles)
+      const refreshInterval =
+        panSinceAi > 0.08 ? AI_PAN_REFRESH_INTERVAL_MS : AI_BACKGROUND_INTERVAL_MS;
       if (
+        initialTriggered &&
         liveAutoRef.current &&
         !inFlightRef.current &&
-        avgLuma >= 18 &&
+        avgLuma >= 24 &&
         lastAiEndRef.current > 0 &&
-        Date.now() - lastAiEndRef.current >= AI_BACKGROUND_INTERVAL_MS
+        Date.now() - lastAiEndRef.current >= refreshInterval
       ) {
         void captureVideoAndInspect(false);
       }
@@ -519,17 +786,25 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
     rafId = window.requestAnimationFrame(loop);
 
     return () => {
-      window.clearTimeout(initialAiTimer);
       window.cancelAnimationFrame(rafId);
     };
   }, [cameraState, captureVideoAndInspect, drawTrackedCirclesOnCanvas]);
 
   const handleManualCheckNow = () => {
     aiGuardrailStatusRef.current = 'ok';
+    consecutiveUncertainRef.current = 0;
     if (cameraState === 'live') {
       void captureVideoAndInspect(true);
     } else if (uploadedPreviewUrl) {
-      void runVisionInspection(uploadedPreviewUrl, 'image/jpeg', true);
+      const meta = uploadedMetaRef.current;
+      void runVisionInspection(uploadedPreviewUrl, 'image/jpeg', true, meta ? {
+        panX: 0,
+        panY: 0,
+        sampleRgba: meta.sampleRgba,
+        mediaW: meta.mediaW,
+        mediaH: meta.mediaH,
+        mode: 'contain',
+      } : undefined);
     }
   };
 
@@ -538,6 +813,9 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
     aiResultRef.current = null;
     aiGuardrailStatusRef.current = 'ok';
     aiLockedProduceIdRef.current = undefined;
+    aiAdaptiveModelRef.current = undefined;
+    aiAnchorReceivedAtRef.current = 0;
+    consecutiveUncertainRef.current = 0;
     trackerRef.current.reset();
     setLiveCount(0);
     setDetailsExpanded(false);
@@ -582,39 +860,71 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
 
         stopStream();
         trackerRef.current.reset();
+        aiAdaptiveModelRef.current = undefined;
+        aiGuardrailStatusRef.current = 'ok';
+        consecutiveUncertainRef.current = 0;
         setUploadedPreviewUrl(compressed);
         setCameraState('fallback_image');
         setResult(null);
+        setLiveCount(0);
         setDetailsExpanded(false);
 
-        // Immediately detect & draw circles on the uploaded photo locally before AI finishes
+        const overlay = overlayCanvasRef.current;
+        overlay?.getContext('2d')?.clearRect(0, 0, overlay.width, overlay.height);
+
         const sample = document.createElement('canvas');
         sample.width = SAMPLE_W;
         sample.height = SAMPLE_H;
         const sctx = sample.getContext('2d');
+        let sampleRgba: Uint8ClampedArray | null = null;
         if (sctx) {
           sctx.drawImage(img, 0, 0, SAMPLE_W, SAMPLE_H);
-          const pixels = sctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
-          const profile = getVisualProfile(selectedIdRef.current);
-          const blobs = detectProduceBlobsFromImageData(pixels, SAMPLE_W, SAMPLE_H, profile);
-          const staticTracks: TrackedLiveObject[] = blobs.map((b, i) => ({
-            trackId: i + 1,
-            nx: b.nx,
-            ny: b.ny,
-            nr: b.nr,
-            vx: 0,
-            vy: 0,
-            qualityScore: b.qualityScore,
-            qualityTag: b.qualityTag,
-            hits: 5,
-            missed: 0,
-            lastSeenMs: performance.now(),
-          }));
-          setLiveCount(staticTracks.length);
-          drawTrackedCirclesOnCanvas(staticTracks, w, h, 'contain', profile.label);
+          sampleRgba = sctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
+          // Only show immediate preview blobs if user explicitly picked a target produce
+          if (selectedIdRef.current !== 'open') {
+            const profile = getVisualProfile(selectedIdRef.current);
+            const blobs = detectProduceBlobsFromImageData(sampleRgba, SAMPLE_W, SAMPLE_H, profile);
+            const staticTracks: TrackedLiveObject[] = blobs.map((b, i) => ({
+              trackId: i + 1,
+              nx: b.nx,
+              ny: b.ny,
+              nr: b.nr,
+              vx: 0,
+              vy: 0,
+              qualityScore: b.qualityScore,
+              qualityTag: b.qualityTag,
+              source: 'local',
+              hits: 5,
+              missed: 0,
+              lastSeenMs: performance.now(),
+              aiAnchoredAtMs: 0,
+            }));
+            setLiveCount(staticTracks.length);
+            const labelItem = getProduceById(selectedIdRef.current);
+            drawTrackedCirclesOnCanvas(
+              staticTracks,
+              w,
+              h,
+              'contain',
+              labelItem?.nameRomanUrdu || profile.label
+            );
+          }
         }
 
-        void runVisionInspection(compressed, 'image/jpeg', true);
+        uploadedMetaRef.current = {
+          sampleRgba,
+          mediaW: w,
+          mediaH: h,
+        };
+
+        void runVisionInspection(compressed, 'image/jpeg', true, {
+          panX: 0,
+          panY: 0,
+          sampleRgba,
+          mediaW: w,
+          mediaH: h,
+          mode: 'contain',
+        });
       };
       img.src = rawUrl;
     };
@@ -786,8 +1096,12 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
               setSelectedId(nextId);
               selectedIdRef.current = nextId;
               aiLockedProduceIdRef.current = undefined;
+              aiAdaptiveModelRef.current = undefined;
+              aiAnchorReceivedAtRef.current = 0;
               aiGuardrailStatusRef.current = 'ok';
+              consecutiveUncertainRef.current = 0;
               trackerRef.current.reset();
+              setLiveCount(0);
               setResult(null);
               setDetailsExpanded(false);
               lastAiEndRef.current = Date.now() - AI_BACKGROUND_INTERVAL_MS;
@@ -870,12 +1184,14 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
           <span className="absolute bottom-0 right-0 w-6 h-6 border-b-2 border-r-2 border-white/40 rounded-br-lg" />
 
           <div className="flex justify-center pt-1">
-            <span className="px-3 py-1 rounded-lg bg-black/60 text-xs font-medium text-white border border-white/10 tabular-nums">
+            <span className="px-3 py-1 rounded-lg bg-black/70 text-xs font-medium text-white border border-white/15 tabular-nums shadow-sm">
               {liveCount > 0
                 ? `${liveCount} good ${selectedProduce?.nameEn || matchedGuide?.nameEn || 'produce'} pick${liveCount === 1 ? '' : 's'} tracked live`
                 : selectedProduce
                 ? `Live tracking ${selectedProduce.nameEn} (${selectedProduce.nameRomanUrdu})…`
-                : 'Live tracking — point at any sabzi cart'}
+                : isInspecting
+                ? 'Identifying sabzi with AI…'
+                : 'Point at any sabzi basket to track'}
             </span>
           </div>
         </div>
@@ -883,7 +1199,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
 
       {/* Low-Light Hint */}
       {lowLightHint && cameraState === 'live' && (
-        <div className="pointer-events-none absolute top-24 inset-x-4 text-center z-20">
+        <div className="pointer-events-none absolute top-28 inset-x-4 text-center z-20">
           <span className="inline-block px-3 py-1 rounded-lg bg-black/75 text-xs text-[#FCD34D]">
             Roshni kam hai — turn on torch or move near light
           </span>
@@ -892,7 +1208,10 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
 
       {/* Bottom Floating HUD & Collapsible Inspection Card */}
       {(cameraState === 'live' || cameraState === 'fallback_image') && (
-        <div className="absolute bottom-0 inset-x-0 z-30 p-3 sm:p-4 bg-gradient-to-t from-black/95 via-black/75 to-transparent pb-safe">
+        <div
+          ref={bottomHudRef}
+          className="absolute bottom-0 inset-x-0 z-30 p-3 sm:p-4 bg-gradient-to-t from-black/95 via-black/75 to-transparent pb-safe"
+        >
           <div className="max-w-2xl mx-auto space-y-2.5">
             {errorMsg && (
               <div className="p-3 rounded-xl bg-[#4A1712]/95 border border-[#EF4444]/60 text-xs sm:text-sm text-white flex items-start gap-2">

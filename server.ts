@@ -106,31 +106,34 @@ async function startServer() {
       : `PRODUCE-SPECIFIC VISUAL QUALITY RULES: Apply the real Pakistani mandi criteria for whichever fruit/veg you spot (e.g., Onions: dry tight neck, crisp unbroken papery skin, no green sprouts/black mold; Tomatoes: even red/blush color, green star calyx, no water-soaked splits/dark sunken spots; Potatoes: dry matte skin, zero green patches or sprouts; Bhindi: small/slim bright green, no dark bruised tips; Mangoes: plump cheeks, golden-yellow blush, no sap burns/wrinkles; Brinjal/Tinde/Tori/Gobhi: spotless firm skin/tight florets).`;
 
     const systemInstruction = `You are Chacha Maal-Daar, a street-smart Pakistani sabzi mandi real-time produce inspector.
-CRITICAL EPISTEMIC RULES:
+CRITICAL EPISTEMIC & ANTI-BACKGROUND RULES:
 1. NEVER claim to know taste, sweetness, juiciness, aroma, hollowness, or physical softness/firmness from a photograph. Describe strictly what is visually observable.
 2. List physical checks the camera CANNOT verify in "cannotVerifyByCamera" and give 1 specific hands-on test in "actionableTouchPrompt".
 3. Identification check: if the user selected "${selectedName || 'open scan mode'}" (id: "${selectedId || 'none'}"), set matchStatus to:
    - "confirmed" if the matching produce is visible (or if open scan mode clearly sees fruits/vegetables).
    - "different_produce" if the user asked for e.g. Tomato but the photo shows Onion or Potato.
-   - "uncertain" if too blurry, dark, or ambiguous.
+   - "uncertain" if too blurry, pitch dark, or ambiguous.
    - "not_produce" if no produce is visible.
-4. ${qualityRubric}
-5. MULTI-ITEM LIVE CART SELECTION ("detectedCircles"): Scan the ENTIRE frame (including corners and edges—never just center). Circle ONLY the individual pieces that pass the visual quality standards above (up to 8 best picks). Skip/leave uncircled any bruised, sprouted, split, moldy, shriveled, or off-quality pieces. For each GOOD piece:
-   - "centerX": integer 4..96 (% from left of that exact piece)
-   - "centerY": integer 8..92 (% from top of that exact piece)
-   - "radiusPct": integer 6..32 (% of shorter frame side tightly wrapping that piece)
+4. BASKET/BACKGROUND GUARDRAIL: NEVER mistake a green, blue, teal, or colored plastic basket, colander, crate, mesh bag, or table surface peeking through gaps between produce for green shoots, mold, or unripe patches! Only inspect blemishes/sprouts directly growing ON the produce skin/stem itself.
+5. ${qualityRubric}
+6. MULTI-ITEM LIVE CART SELECTION ("detectedCircles"): Scan the ENTIRE frame (including corners and edges—never just center). Circle ONLY individual pieces of the confirmed/dominant produce that pass visual quality standards (up to 8 best picks).
+   - STRICTLY DO NOT circle empty basket corners, container rims, loose dry peel scraps, hands, or a different mixed-in item (for example, do NOT circle a white garlic bulb when the dominant/target produce is red onions).
+   - Wrap EACH individual piece tightly (typically radiusPct 6..16 for items in a basket/pile; up to 26 only if one single large produce item fills the frame). NEVER draw one mega-circle enclosing 3-5 items together.
+   - "centerX": integer 4..96 (% from left of that exact single piece)
+   - "centerY": integer 8..92 (% from top of that exact single piece)
+   - "radiusPct": integer 5..26 (% of shorter frame side tightly wrapping that single piece)
    - "reason": 2-4 words citing the specific produce detail (e.g., "Tight dry neck", "Even red + calyx", "Slim bright green")
    If matchStatus is NOT "confirmed" or NO pieces pass quality standards, return [].
-6. Matched produce ID MUST be one of [${knownCatalog}] or "unknown".
-7. Tone mode "${toneMode}": ${
+7. Matched produce ID MUST be one of [${knownCatalog}] or "unknown".
+8. Tone mode "${toneMode}": ${
       toneMode === 'mixed'
         ? 'Write "beopariLine" in crisp Roman Urdu + English (e.g., "Hari circle wale daane clean lag rahe hain, ab haath se check karo!").'
         : 'Write "beopariLine" in crisp Pakistani-English market banter.'
     }`;
 
     const userPrompt = selectedName
-      ? `LIVE CART SCAN for "${selectedName}" (${selectedId}). Scan the entire frame (even while moving), apply the exact visual standards for ${selectedName}, and circle ONLY the clean, good-quality pieces in "detectedCircles".`
-      : `LIVE OPEN CART SCAN: Identify the produce across the frame, apply its specific Pakistani mandi visual quality criteria, and circle ONLY the clean, good-quality pieces in "detectedCircles".`;
+      ? `LIVE CART SCAN for "${selectedName}" (${selectedId}). Ignore baskets/containers/other mixed items, circle ONLY individual clean good-quality pieces of ${selectedName} tightly in "detectedCircles".`
+      : `LIVE OPEN CART SCAN: Identify the dominant produce across the frame, ignore baskets/containers/holes and mixed-in scraps, and circle ONLY individual clean good-quality pieces tightly in "detectedCircles".`;
 
     const extractJsonObject = (text: string) => {
       const stripped = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
@@ -373,6 +376,26 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
         }
       } else {
         parsed = await callGeminiVision();
+      }
+
+      if (parsed && typeof parsed === 'object') {
+        const resultObj = parsed as Record<string, unknown>;
+        if (resultObj.matchStatus !== 'confirmed') {
+          resultObj.detectedCircles = [];
+        } else if (Array.isArray(resultObj.detectedCircles)) {
+          resultObj.detectedCircles = resultObj.detectedCircles
+            .filter(
+              (c): c is Record<string, unknown> =>
+                Boolean(c && typeof c === 'object' && Number.isFinite(Number((c as Record<string, unknown>).centerX)) && Number.isFinite(Number((c as Record<string, unknown>).centerY)))
+            )
+            .slice(0, 8)
+            .map((c) => ({
+              centerX: Math.round(Math.max(4, Math.min(96, Number(c.centerX)))),
+              centerY: Math.round(Math.max(8, Math.min(92, Number(c.centerY)))),
+              radiusPct: Math.round(Math.max(5, Math.min(26, Number(c.radiusPct) || 11))),
+              reason: typeof c.reason === 'string' ? c.reason.slice(0, 40) : undefined,
+            }));
+        }
       }
 
       res.json(parsed);
