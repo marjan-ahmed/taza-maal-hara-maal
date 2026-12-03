@@ -1,3 +1,10 @@
+export interface ContourPoint {
+  x: number; // normalized 0..1 of frame width
+  y: number; // normalized 0..1 of frame height
+}
+
+export const CONTOUR_POINT_COUNT = 24;
+
 export interface ProduceVisualProfile {
   id: string;
   label: string;
@@ -9,6 +16,7 @@ export interface ProduceVisualProfile {
   allowLowSatCream?: boolean; // e.g. cauliflower, garlic
   rejectGreen?: boolean; // e.g. potato green solanine rejection
   allowLargeSingle?: boolean; // watermelon, cauliflower, bottle-gourd, melon
+  allowElongatedSingle?: boolean; // banana, bhindi, tori, cucumber, brinjal, papaya
   qualityHint: string;
 }
 
@@ -23,12 +31,10 @@ export interface AdaptiveColorModel {
 export interface RawBlobCandidate {
   nx: number; // 0..1 center X in frame
   ny: number; // 0..1 center Y in frame
-  nr: number; // 0..0.5 radius normalized to min(frameW, frameH)
+  nr: number; // 0..0.5 effective radius normalized to min(frameW, frameH)
+  contour: ContourPoint[]; // 24-point shape-hugging normalized outline
   qualityScore: number; // 0..100
   qualityTag: string;
-  meanHue?: number;
-  meanSat?: number;
-  meanVal?: number;
 }
 
 export interface TrackedLiveObject {
@@ -36,6 +42,7 @@ export interface TrackedLiveObject {
   nx: number;
   ny: number;
   nr: number;
+  contour: ContourPoint[];
   vx: number;
   vy: number;
   qualityScore: number;
@@ -51,6 +58,7 @@ export interface AiAnchorCircle {
   nx: number;
   ny: number;
   nr: number;
+  contour: ContourPoint[];
   qualityScore: number;
   qualityTag: string;
 }
@@ -68,12 +76,10 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
   onion: {
     id: 'onion',
     label: 'Onion',
-    // Red/purple onions (285..358) and rich golden-copper onions (16..42 with sat >= 0.24)
-    // Explicitly excludes pale cream/white garlic and teal/green baskets
     hueRanges: [[285, 358], [16, 42]],
     minSat: 0.24,
     minVal: 0.16,
-    maxVal: 0.90,
+    maxVal: 0.9,
     qualityHint: 'Clean papery skin',
   },
   potato: {
@@ -94,6 +100,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.26,
     minVal: 0.18,
     maxVal: 0.9,
+    allowElongatedSingle: true,
     qualityHint: 'Crisp emerald pod',
   },
   'green-chilli': {
@@ -103,6 +110,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.3,
     minVal: 0.2,
     maxVal: 0.92,
+    allowElongatedSingle: true,
     qualityHint: 'Glossy tight pod',
   },
   mango: {
@@ -112,6 +120,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.36,
     minVal: 0.32,
     maxVal: 0.98,
+    allowElongatedSingle: true,
     qualityHint: 'Plump golden blush',
   },
   banana: {
@@ -121,6 +130,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.38,
     minVal: 0.38,
     maxVal: 0.98,
+    allowElongatedSingle: true,
     qualityHint: 'Clean yellow peel',
   },
   apple: {
@@ -168,6 +178,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     maxSat: 0.56,
     minVal: 0.32,
     maxVal: 0.9,
+    allowElongatedSingle: true,
     qualityHint: 'Tight plump root',
   },
   garlic: {
@@ -188,6 +199,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.26,
     minVal: 0.18,
     maxVal: 0.88,
+    allowElongatedSingle: true,
     qualityHint: 'Firm green skin',
   },
   spinach: {
@@ -207,6 +219,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.26,
     minVal: 0.18,
     maxVal: 0.88,
+    allowElongatedSingle: true,
     qualityHint: 'Deep green ridges',
   },
   'bottle-gourd': {
@@ -217,6 +230,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minVal: 0.36,
     maxVal: 0.94,
     allowLargeSingle: true,
+    allowElongatedSingle: true,
     qualityHint: 'Pale smooth skin',
   },
   brinjal: {
@@ -226,6 +240,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.22,
     minVal: 0.1,
     maxVal: 0.72,
+    allowElongatedSingle: true,
     qualityHint: 'Glossy purple skin',
   },
   cauliflower: {
@@ -275,6 +290,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.24,
     minVal: 0.18,
     maxVal: 0.9,
+    allowElongatedSingle: true,
     qualityHint: 'Plump taut berries',
   },
   papaya: {
@@ -285,6 +301,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minVal: 0.28,
     maxVal: 0.95,
     allowLargeSingle: true,
+    allowElongatedSingle: true,
     qualityHint: 'Smooth blush skin',
   },
   tinde: {
@@ -303,6 +320,7 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
     minSat: 0.26,
     minVal: 0.2,
     maxVal: 0.88,
+    allowElongatedSingle: true,
     qualityHint: 'Slim fresh skin',
   },
 };
@@ -310,7 +328,6 @@ const PRODUCE_PROFILES: Record<string, ProduceVisualProfile> = {
 const AUTO_PROFILE: ProduceVisualProfile = {
   id: 'open',
   label: 'Produce',
-  // Excludes teal/cyan plastic crates (144..260)
   hueRanges: [[334, 360], [0, 62], [72, 138], [272, 332]],
   minSat: 0.3,
   minVal: 0.18,
@@ -335,8 +352,277 @@ function hueInRanges(h: number, ranges: Array<[number, number]>): boolean {
   return false;
 }
 
+export function buildFallbackEllipseContour(
+  nx: number,
+  ny: number,
+  rx: number,
+  ry: number
+): ContourPoint[] {
+  const pts: ContourPoint[] = [];
+  for (let i = 0; i < CONTOUR_POINT_COUNT; i++) {
+    // Start at top-center (-PI/2) moving clockwise so vertex order matches traced contours
+    const angle = -Math.PI / 2 + (i * Math.PI * 2) / CONTOUR_POINT_COUNT;
+    pts.push({
+      x: nx + Math.cos(angle) * rx,
+      y: ny + Math.sin(angle) * ry,
+    });
+  }
+  return pts;
+}
+
+// 8-connected clockwise neighbor offsets (W, NW, N, NE, E, SE, S, SW)
+const MOORE_DIRS: ReadonlyArray<readonly [number, number]> = [
+  [-1, 0],
+  [-1, -1],
+  [0, -1],
+  [1, -1],
+  [1, 0],
+  [1, 1],
+  [0, 1],
+  [-1, 1],
+];
+
 /**
- * Extracts grayscale luma + downsampled HSV stats for fast 60fps tracking & optical flow.
+ * Extracts a smooth, shape-hugging 24-vertex closed polygon contour from any segmented
+ * list of foreground pixel indices using morphological hole-closing, Moore-Neighbor
+ * outer perimeter tracing, canonical top-center rotation, arc-length resampling, and smoothing.
+ */
+export function extractContourFromPixelList(
+  pixels: number[],
+  width: number,
+  height: number,
+  fallbackNx: number,
+  fallbackNy: number,
+  fallbackNr: number
+): ContourPoint[] {
+  if (pixels.length < 10) {
+    const minDim = Math.min(width, height);
+    const rx = (fallbackNr * minDim) / width;
+    const ry = (fallbackNr * minDim) / height;
+    return buildFallbackEllipseContour(fallbackNx, fallbackNy, rx, ry);
+  }
+
+  let minX = width;
+  let maxX = 0;
+  let minY = height;
+  let maxY = 0;
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const px = p % width;
+    const py = (p / width) | 0;
+    if (px < minX) minX = px;
+    if (px > maxX) maxX = px;
+    if (py < minY) minY = py;
+    if (py > maxY) maxY = py;
+  }
+
+  const pad = 2;
+  const ox = minX - pad;
+  const oy = minY - pad;
+  const gw = maxX - minX + 1 + pad * 2;
+  const gh = maxY - minY + 1 + pad * 2;
+  const raw = new Uint8Array(gw * gh);
+
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const gx = (p % width) - ox;
+    const gy = ((p / width) | 0) - oy;
+    raw[gy * gw + gx] = 1;
+  }
+
+  // 1-pass 3x3 morphological hole-filling so highlights/pinholes don't dent the outer edge
+  const closed = new Uint8Array(raw);
+  for (let y = 1; y < gh - 1; y++) {
+    const row = y * gw;
+    for (let x = 1; x < gw - 1; x++) {
+      const idx = row + x;
+      if (raw[idx] === 1) continue;
+      const n4 = raw[idx - 1] + raw[idx + 1] + raw[idx - gw] + raw[idx + gw];
+      if (n4 >= 3) {
+        closed[idx] = 1;
+      }
+    }
+  }
+
+  // Find starting boundary pixel (top-most, then left-most)
+  let sx = -1;
+  let sy = -1;
+  for (let y = 1; y < gh - 1 && sx === -1; y++) {
+    const row = y * gw;
+    for (let x = 1; x < gw - 1; x++) {
+      if (closed[row + x] === 1) {
+        sx = x;
+        sy = y;
+        break;
+      }
+    }
+  }
+
+  if (sx === -1) {
+    const minDim = Math.min(width, height);
+    return buildFallbackEllipseContour(
+      fallbackNx,
+      fallbackNy,
+      (fallbackNr * minDim) / width,
+      (fallbackNr * minDim) / height
+    );
+  }
+
+  // Moore-Neighbor outer contour trace
+  const boundary: ContourPoint[] = [{ x: sx + ox + 0.5, y: sy + oy + 0.5 }];
+  let cx = sx;
+  let cy = sy;
+  let bx = sx - 1; // guaranteed 0 because sx is leftmost on row sy
+  let by = sy;
+  let startEntryBx = -1;
+  let startEntryBy = -1;
+  const maxSteps = Math.min(2000, gw * gh * 3);
+
+  for (let step = 0; step < maxSteps; step++) {
+    // Identify direction from current (cx, cy) back to backtrack (bx, by)
+    let dirIdx = 0;
+    const dxBack = bx - cx;
+    const dyBack = by - cy;
+    for (let d = 0; d < 8; d++) {
+      if (MOORE_DIRS[d][0] === dxBack && MOORE_DIRS[d][1] === dyBack) {
+        dirIdx = d;
+        break;
+      }
+    }
+
+    let foundNext = false;
+    let prevZeroX = bx;
+    let prevZeroY = by;
+
+    for (let k = 1; k <= 8; k++) {
+      const nd = (dirIdx + k) % 8;
+      const nx = cx + MOORE_DIRS[nd][0];
+      const ny = cy + MOORE_DIRS[nd][1];
+      if (nx >= 0 && nx < gw && ny >= 0 && ny < gh && closed[ny * gw + nx] === 1) {
+        if (cx === sx && cy === sy) {
+          if (startEntryBx === -1) {
+            startEntryBx = prevZeroX;
+            startEntryBy = prevZeroY;
+          } else if (prevZeroX === startEntryBx && prevZeroY === startEntryBy && boundary.length > 3) {
+            foundNext = false;
+            break;
+          }
+        }
+        bx = prevZeroX;
+        by = prevZeroY;
+        cx = nx;
+        cy = ny;
+        foundNext = true;
+        break;
+      }
+      prevZeroX = nx;
+      prevZeroY = ny;
+    }
+
+    if (!foundNext) break;
+    if (cx === sx && cy === sy && boundary.length > 3) {
+      // Check Jacob's stopping criterion or cleanly close the loop
+      break;
+    }
+    boundary.push({ x: cx + ox + 0.5, y: cy + oy + 0.5 });
+  }
+
+  if (boundary.length < 5) {
+    const bw = Math.max(2, maxX - minX + 1) * 0.54;
+    const bh = Math.max(2, maxY - minY + 1) * 0.54;
+    return buildFallbackEllipseContour(
+      (minX + maxX + 1) / 2 / width,
+      (minY + maxY + 1) / 2 / height,
+      bw / width,
+      bh / height
+    );
+  }
+
+  // Ensure clockwise orientation in image space (signed area > 0 for +y down)
+  let signedArea2 = 0;
+  for (let i = 0; i < boundary.length; i++) {
+    const a = boundary[i];
+    const b = boundary[(i + 1) % boundary.length];
+    signedArea2 += a.x * b.y - b.x * a.y;
+  }
+  const ordered = signedArea2 < 0 ? [...boundary].reverse() : boundary;
+
+  // Canonical start vertex: top-most point closest to horizontal midpoint (prevents twisting between frames)
+  const midX = (minX + maxX + 1) / 2;
+  let startIdx = 0;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < ordered.length; i++) {
+    const s = ordered[i].y * 4 + Math.abs(ordered[i].x - midX) * 0.35;
+    if (s < bestScore) {
+      bestScore = s;
+      startIdx = i;
+    }
+  }
+  const rotated: ContourPoint[] = [];
+  for (let i = 0; i < ordered.length; i++) {
+    rotated.push(ordered[(startIdx + i) % ordered.length]);
+  }
+
+  // Compute cumulative perimeter for uniform arc-length resampling
+  const cumLen = new Float32Array(rotated.length + 1);
+  for (let i = 0; i < rotated.length; i++) {
+    const a = rotated[i];
+    const b = rotated[(i + 1) % rotated.length];
+    cumLen[i + 1] = cumLen[i] + Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  const totalPerim = cumLen[rotated.length];
+  if (totalPerim < 1) {
+    const minDim = Math.min(width, height);
+    return buildFallbackEllipseContour(
+      fallbackNx,
+      fallbackNy,
+      (fallbackNr * minDim) / width,
+      (fallbackNr * minDim) / height
+    );
+  }
+
+  const resampled: ContourPoint[] = [];
+  let seg = 0;
+  for (let k = 0; k < CONTOUR_POINT_COUNT; k++) {
+    const target = (k * totalPerim) / CONTOUR_POINT_COUNT;
+    while (seg < rotated.length - 1 && cumLen[seg + 1] < target) {
+      seg++;
+    }
+    const segLen = Math.max(1e-5, cumLen[seg + 1] - cumLen[seg]);
+    const t = Math.max(0, Math.min(1, (target - cumLen[seg]) / segLen));
+    const p0 = rotated[seg];
+    const p1 = rotated[(seg + 1) % rotated.length];
+    resampled.push({
+      x: p0.x + (p1.x - p0.x) * t,
+      y: p0.y + (p1.y - p0.y) * t,
+    });
+  }
+
+  // 2 passes of cyclic Laplacian smoothing for sleek organic curves
+  let smoothed = resampled;
+  for (let pass = 0; pass < 2; pass++) {
+    const nextPts: ContourPoint[] = new Array(CONTOUR_POINT_COUNT);
+    for (let i = 0; i < CONTOUR_POINT_COUNT; i++) {
+      const prev = smoothed[(i - 1 + CONTOUR_POINT_COUNT) % CONTOUR_POINT_COUNT];
+      const curr = smoothed[i];
+      const next = smoothed[(i + 1) % CONTOUR_POINT_COUNT];
+      nextPts[i] = {
+        x: prev.x * 0.22 + curr.x * 0.56 + next.x * 0.22,
+        y: prev.y * 0.22 + curr.y * 0.56 + next.y * 0.22,
+      };
+    }
+    smoothed = nextPts;
+  }
+
+  // Normalize to [0..1]
+  return smoothed.map((pt) => ({
+    x: Math.max(0.01, Math.min(0.99, pt.x / width)),
+    y: Math.max(0.01, Math.min(0.99, pt.y / height)),
+  }));
+}
+
+/**
+ * Extracts grayscale luma for fast 60fps optical flow.
  */
 export function extractLumaBuffer(
   rgba: Uint8ClampedArray,
@@ -356,8 +642,7 @@ export function extractLumaBuffer(
 }
 
 /**
- * Fast 2D camera pan estimator on 96x72 luma frames (< 0.15ms per frame).
- * Uses 1D row/col projection coarse search + 2D strided patch verification.
+ * Fast 2D camera pan estimator (< 0.15ms per frame).
  */
 export function estimateCameraShift(
   prevLuma: Uint8Array,
@@ -365,20 +650,19 @@ export function estimateCameraShift(
   width: number,
   height: number
 ): { shiftNx: number; shiftNy: number } {
-  const maxDx = 10;
-  const maxDy = 8;
+  const maxDx = Math.max(8, Math.round(width * 0.1));
+  const maxDy = Math.max(6, Math.round(height * 0.1));
 
-  // Build horizontal & vertical mean-subtracted intensity signatures
   const prevRow = new Float32Array(height);
   const currRow = new Float32Array(height);
   const prevCol = new Float32Array(width);
   const currCol = new Float32Array(width);
 
-  for (let y = 8; y < height - 8; y++) {
+  for (let y = 10; y < height - 10; y++) {
     let pr = 0;
     let cr = 0;
     const off = y * width;
-    for (let x = 8; x < width - 8; x += 2) {
+    for (let x = 10; x < width - 10; x += 2) {
       pr += prevLuma[off + x];
       cr += currLuma[off + x];
     }
@@ -386,10 +670,10 @@ export function estimateCameraShift(
     currRow[y] = cr;
   }
 
-  for (let x = 8; x < width - 8; x++) {
+  for (let x = 10; x < width - 10; x++) {
     let pc = 0;
     let cc = 0;
-    for (let y = 8; y < height - 8; y += 2) {
+    for (let y = 10; y < height - 10; y += 2) {
       const idx = y * width + x;
       pc += prevLuma[idx];
       cc += currLuma[idx];
@@ -403,7 +687,7 @@ export function estimateCameraShift(
   for (let dx = -maxDx; dx <= maxDx; dx++) {
     let err = 0;
     let cnt = 0;
-    for (let x = 14; x < width - 14; x++) {
+    for (let x = 16; x < width - 16; x += 2) {
       const nx = x + dx;
       if (nx < 8 || nx >= width - 8) continue;
       err += Math.abs(prevCol[x] - currCol[nx]);
@@ -421,7 +705,7 @@ export function estimateCameraShift(
   for (let dy = -maxDy; dy <= maxDy; dy++) {
     let err = 0;
     let cnt = 0;
-    for (let y = 12; y < height - 12; y++) {
+    for (let y = 14; y < height - 14; y += 2) {
       const ny = y + dy;
       if (ny < 8 || ny >= height - 8) continue;
       err += Math.abs(prevRow[y] - currRow[ny]);
@@ -434,7 +718,6 @@ export function estimateCameraShift(
     }
   }
 
-  // Refine +/-1px in full 2D grid to avoid 1D projection false minima
   let finalDx = bestDx;
   let finalDy = bestDy;
   let best2DErr = Number.POSITIVE_INFINITY;
@@ -443,11 +726,11 @@ export function estimateCameraShift(
     for (let dx = Math.max(-maxDx, bestDx - 1); dx <= Math.min(maxDx, bestDx + 1); dx++) {
       let err = 0;
       let cnt = 0;
-      for (let y = 12; y < height - 12; y += 3) {
+      for (let y = 14; y < height - 14; y += 4) {
         const ny = y + dy;
         const pOff = y * width;
         const cOff = ny * width;
-        for (let x = 14; x < width - 14; x += 3) {
+        for (let x = 16; x < width - 16; x += 4) {
           err += Math.abs(prevLuma[pOff + x] - currLuma[cOff + (x + dx)]);
           cnt++;
         }
@@ -461,17 +744,181 @@ export function estimateCameraShift(
     }
   }
 
-  // Ignore tiny 1px noise unless consistent, or smooth gently
   return {
     shiftNx: finalDx / width,
     shiftNy: finalDy / height,
   };
 }
 
+function rgbToHsv(r8: number, g8: number, b8: number): [number, number, number] {
+  const r = r8 / 255;
+  const g = g8 / 255;
+  const b = b8 / 255;
+  const max = r > g ? (r > b ? r : b) : g > b ? g : b;
+  const min = r < g ? (r < b ? r : b) : g < b ? g : b;
+  const d = max - min;
+  const v = max;
+  const s = max === 0 ? 0 : d / max;
+  let h = 0;
+  if (d !== 0) {
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    else if (max === g) h = ((b - r) / d + 2) * 60;
+    else h = ((r - g) / d + 4) * 60;
+  }
+  return [h, s, v];
+}
+
 /**
- * Learns the exact hue/saturation appearance model inside AI-confirmed produce circles,
- * so between AI refreshes the 60fps local tracker ignores mixed items (like garlic in onions)
- * and plastic baskets/crates.
+ * Segments the exact foreground shape around an AI-confirmed piece center (nx, ny, nr)
+ * directly from the captured RGBA image so even AI-anchored detections hug the real fruit/veg shape!
+ */
+export function extractShapeAroundAnchor(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  nx: number,
+  ny: number,
+  nr: number,
+  profile: ProduceVisualProfile,
+  adaptiveModel?: AdaptiveColorModel
+): ContourPoint[] {
+  const minDim = Math.min(width, height);
+  const cx = Math.round(nx * width);
+  const cy = Math.round(ny * height);
+  const rPx = Math.max(6, nr * minDim);
+
+  // Sample local dominant hue/sat inside core of anchor if no adaptive model yet
+  let refHue = adaptiveModel?.meanHue ?? -1;
+  let refSat = adaptiveModel?.meanSat ?? profile.minSat;
+  if (refHue < 0) {
+    let sinS = 0;
+    let cosS = 0;
+    let satS = 0;
+    let cnt = 0;
+    const coreR = Math.max(3, Math.round(rPx * 0.45));
+    for (let dy = -coreR; dy <= coreR; dy++) {
+      const py = cy + dy;
+      if (py < 0 || py >= height) continue;
+      for (let dx = -coreR; dx <= coreR; dx++) {
+        const px = cx + dx;
+        if (px < 0 || px >= width || dx * dx + dy * dy > coreR * coreR) continue;
+        const i = (py * width + px) * 4;
+        const [h, s, v] = rgbToHsv(rgba[i], rgba[i + 1], rgba[i + 2]);
+        if (v < 0.14 || (h >= 145 && h <= 220 && s >= 0.15)) continue;
+        if (!profile.allowLowSatCream && s < profile.minSat * 0.7) continue;
+        const rad = (h * Math.PI) / 180;
+        sinS += Math.sin(rad);
+        cosS += Math.cos(rad);
+        satS += s;
+        cnt++;
+      }
+    }
+    if (cnt >= 5) {
+      refHue = (Math.atan2(sinS / cnt, cosS / cnt) * 180) / Math.PI;
+      if (refHue < 0) refHue += 360;
+      refSat = satS / cnt;
+    }
+  }
+
+  // Allow elongated objects (banana, bhindi, mirchi, lauki) to extend further in the search box
+  const spanFactor = profile.allowElongatedSingle || profile.allowLargeSingle ? 2.1 : 1.38;
+  const maxSpan = Math.min(minDim * 0.44, rPx * spanFactor);
+  const x0 = Math.max(0, Math.floor(cx - maxSpan));
+  const x1 = Math.min(width - 1, Math.ceil(cx + maxSpan));
+  const y0 = Math.max(0, Math.floor(cy - maxSpan));
+  const y1 = Math.min(height - 1, Math.ceil(cy + maxSpan));
+
+  const total = width * height;
+  const localMask = new Uint8Array(total);
+  let seedPixel = -1;
+  let bestSeedDist = Number.POSITIVE_INFINITY;
+
+  for (let py = y0; py <= y1; py++) {
+    for (let px = x0; px <= x1; px++) {
+      const p = py * width + px;
+      const i = p * 4;
+      const [h, s, v] = rgbToHsv(rgba[i], rgba[i + 1], rgba[i + 2]);
+
+      // Reject teal/cyan plastic baskets & dark cracks
+      if (h >= 145 && h <= 220 && s >= 0.15) continue;
+      if (v < profile.minVal || v > profile.maxVal) continue;
+      if (!profile.allowLowSatCream && s < Math.max(profile.minSat * 0.78, refSat * 0.52)) continue;
+      if (profile.allowLowSatCream && s > (profile.maxSat ?? 0.24)) continue;
+
+      let colorMatch = false;
+      if (profile.allowLowSatCream) {
+        colorMatch = s <= (profile.maxSat ?? 0.24);
+      } else if (refHue >= 0) {
+        colorMatch = hueDiffDeg(h, refHue) <= 34;
+      } else {
+        colorMatch = hueInRanges(h, profile.hueRanges);
+      }
+
+      if (colorMatch) {
+        localMask[p] = 1;
+        const d = Math.hypot(px - cx, py - cy);
+        if (d < bestSeedDist && d <= rPx * 0.85) {
+          bestSeedDist = d;
+          seedPixel = p;
+        }
+      }
+    }
+  }
+
+  if (seedPixel === -1) {
+    return buildFallbackEllipseContour(
+      nx,
+      ny,
+      (nr * minDim) / width,
+      (nr * minDim) / height
+    );
+  }
+
+  // BFS flood-fill from seedPixel within the object's local window
+  const visited = new Uint8Array(total);
+  const queue = [seedPixel];
+  visited[seedPixel] = 1;
+  const pixels: number[] = [];
+  const maxPixels = Math.round(Math.PI * maxSpan * maxSpan * 0.9);
+
+  for (let qh = 0; qh < queue.length && pixels.length < maxPixels; qh++) {
+    const p = queue[qh];
+    pixels.push(p);
+    const px = p % width;
+    const py = (p / width) | 0;
+
+    if (px > x0 && localMask[p - 1] === 1 && visited[p - 1] === 0) {
+      visited[p - 1] = 1;
+      queue.push(p - 1);
+    }
+    if (px < x1 && localMask[p + 1] === 1 && visited[p + 1] === 0) {
+      visited[p + 1] = 1;
+      queue.push(p + 1);
+    }
+    if (py > y0 && localMask[p - width] === 1 && visited[p - width] === 0) {
+      visited[p - width] = 1;
+      queue.push(p - width);
+    }
+    if (py < y1 && localMask[p + width] === 1 && visited[p + width] === 0) {
+      visited[p + width] = 1;
+      queue.push(p + width);
+    }
+  }
+
+  if (pixels.length < 14) {
+    return buildFallbackEllipseContour(
+      nx,
+      ny,
+      (nr * minDim) / width,
+      (nr * minDim) / height
+    );
+  }
+
+  return extractContourFromPixelList(pixels, width, height, nx, ny, nr);
+}
+
+/**
+ * Learns the exact hue/saturation appearance model inside AI-confirmed produce circles.
  */
 export function buildAdaptiveColorModel(
   rgba: Uint8ClampedArray,
@@ -491,7 +938,7 @@ export function buildAdaptiveColorModel(
   for (const c of circles) {
     const cx = c.nx * width;
     const cy = c.ny * height;
-    const r = Math.max(3, c.nr * Math.min(width, height) * 0.65);
+    const r = Math.max(3, c.nr * Math.min(width, height) * 0.6);
     const x0 = Math.max(0, Math.floor(cx - r));
     const x1 = Math.min(width - 1, Math.ceil(cx + r));
     const y0 = Math.max(0, Math.floor(cy - r));
@@ -505,25 +952,9 @@ export function buildAdaptiveColorModel(
         if (dx * dx + dy * dy > r2) continue;
 
         const i = (y * width + x) * 4;
-        const rC = rgba[i] / 255;
-        const gC = rgba[i + 1] / 255;
-        const bC = rgba[i + 2] / 255;
-        const max = rC > gC ? (rC > bC ? rC : bC) : gC > bC ? gC : bC;
-        const min = rC < gC ? (rC < bC ? rC : bC) : gC < bC ? gC : bC;
-        const d = max - min;
-        const v = max;
-        const s = max === 0 ? 0 : d / max;
+        const [h, s, v] = rgbToHsv(rgba[i], rgba[i + 1], rgba[i + 2]);
 
-        let h = 0;
-        if (d !== 0) {
-          if (max === rC) h = ((gC - bC) / d + (gC < bC ? 6 : 0)) * 60;
-          else if (max === gC) h = ((bC - rC) / d + 2) * 60;
-          else h = ((rC - gC) / d + 4) * 60;
-        }
-
-        // Exclude teal/cyan plastic peeking inside the outer edge of a circle
-        if (h >= 145 && h <= 215 && s >= 0.16) continue;
-        // Exclude black shadows
+        if (h >= 145 && h <= 220 && s >= 0.15) continue;
         if (v < 0.15) continue;
         if (!profile.allowLowSatCream && s < Math.max(0.14, profile.minSat * 0.75)) continue;
 
@@ -552,10 +983,9 @@ export function buildAdaptiveColorModel(
 }
 
 /**
- * Fast on-device real-time produce detector with:
- * - Plastic colander/crate & void-hole rejection
- * - Adaptive color refinement when AI has confirmed the produce
- * - Local-peak watershed splitting so touching items stay individual tight circles
+ * Real-time shape-extracting produce detector:
+ * Segments individual items (splitting touching clusters via local peaks while keeping
+ * elongated curved items intact) and traces a smooth 24-point silhouette contour for each!
  */
 export function detectProduceBlobsFromImageData(
   rgba: Uint8ClampedArray,
@@ -569,7 +999,6 @@ export function detectProduceBlobsFromImageData(
   const darkDefectMask = new Uint8Array(total);
   const greenDefectMask = new Uint8Array(total);
   const plasticOrHoleMask = new Uint8Array(total);
-  const hueArr = new Float32Array(total);
   const satArr = new Float32Array(total);
   const valArr = new Float32Array(total);
 
@@ -578,36 +1007,13 @@ export function detectProduceBlobsFromImageData(
     : profile.minSat;
 
   for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
-    const r = rgba[i] / 255;
-    const g = rgba[i + 1] / 255;
-    const b = rgba[i + 2] / 255;
-
-    const max = r > g ? (r > b ? r : b) : g > b ? g : b;
-    const min = r < g ? (r < b ? r : b) : g < b ? g : b;
-    const d = max - min;
-    const v = max;
-    const s = max === 0 ? 0 : d / max;
-
-    let h = 0;
-    if (d !== 0) {
-      if (max === r) {
-        h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
-      } else if (max === g) {
-        h = ((b - r) / d + 2) * 60;
-      } else {
-        h = ((r - g) / d + 4) * 60;
-      }
-    }
-
-    hueArr[p] = h;
+    const [h, s, v] = rgbToHsv(rgba[i], rgba[i + 1], rgba[i + 2]);
     satArr[p] = s;
     valArr[p] = v;
 
-    // Detect teal/cyan/blue plastic baskets & crates
     if (h >= 145 && h <= 220 && s >= 0.15) {
       plasticOrHoleMask[p] = 1;
     } else if (!profile.allowLowSatCream && s < 0.12 && v > 0.62) {
-      // Bright neutral floor/paper/garlic cutout holes
       plasticOrHoleMask[p] = 1;
     }
 
@@ -623,7 +1029,6 @@ export function detectProduceBlobsFromImageData(
     if (profile.maxSat !== undefined && s > profile.maxSat) continue;
     if (!profile.allowLowSatCream && s < minSatEff) continue;
 
-    // In auto mode, skip typical human skin peach tones unless deeply saturated
     if (profile.id === 'open' && h >= 10 && h <= 34 && s < 0.48 && v > 0.45) {
       continue;
     }
@@ -634,7 +1039,6 @@ export function detectProduceBlobsFromImageData(
       }
     } else if (hueInRanges(h, profile.hueRanges)) {
       if (adaptiveModel) {
-        // Also match adaptive hue learned from verified items (prevents garlic matching onion)
         if (hueDiffDeg(h, adaptiveModel.meanHue) <= adaptiveModel.hueTolerance) {
           fgMask[p] = 1;
         }
@@ -644,7 +1048,7 @@ export function detectProduceBlobsFromImageData(
     }
   }
 
-  // Fast 3x3 morphological majority filter (cleans pixel noise & preserves separation gaps)
+  // Fast 3x3 morphological majority filter
   const cleanMask = new Uint8Array(total);
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
@@ -666,8 +1070,7 @@ export function detectProduceBlobsFromImageData(
     }
   }
 
-  // Compute fast interior distance density map (0..25) on 5x5 neighborhood
-  // Used to split touching items into individual pieces around their true centers!
+  // 5x5 local foreground density map for splitting touching round piles
   const densityMap = new Uint8Array(total);
   for (let y = 2; y < height - 2; y++) {
     const row = y * width;
@@ -692,11 +1095,13 @@ export function detectProduceBlobsFromImageData(
   const queue = new Int32Array(total);
   const candidates: RawBlobCandidate[] = [];
   const minDim = Math.min(width, height);
-  const minArea = Math.max(20, Math.round(total * 0.004));
+  const minArea = Math.max(24, Math.round(total * 0.0038));
   const maxSingleArea = profile.allowLargeSingle
     ? Math.round(total * 0.34)
+    : profile.allowElongatedSingle
+    ? Math.round(total * 0.24)
     : Math.round(total * 0.095);
-  const maxAllowedRadius = profile.allowLargeSingle ? 0.27 : 0.18;
+  const maxAllowedRadius = profile.allowLargeSingle || profile.allowElongatedSingle ? 0.28 : 0.18;
 
   for (let start = 0; start < total; start++) {
     if (cleanMask[start] === 0 || visited[start] === 1) continue;
@@ -757,32 +1162,27 @@ export function detectProduceBlobsFromImageData(
 
     const boxW = maxX - minX + 1;
     const boxH = maxY - minY + 1;
+    const boxArea = Math.max(1, boxW * boxH);
 
-    // Count internal basket/plastic/void holes inside bounding box
     let boxPlasticOrHoles = 0;
     let boxDefects = defectCount;
     for (let yy = minY; yy <= maxY; yy++) {
       const rOff = yy * width;
       for (let xx = minX; xx <= maxX; xx++) {
         const idx = rOff + xx;
-        if (plasticOrHoleMask[idx] === 1) {
-          boxPlasticOrHoles++;
-        }
-        if (darkDefectMask[idx] === 1 || greenDefectMask[idx] === 1) {
-          boxDefects++;
-        }
+        if (plasticOrHoleMask[idx] === 1) boxPlasticOrHoles++;
+        if (darkDefectMask[idx] === 1 || greenDefectMask[idx] === 1) boxDefects++;
       }
     }
 
-    const boxArea = Math.max(1, boxW * boxH);
     const plasticRatio = boxPlasticOrHoles / boxArea;
-    // Reject perforated colander/crate areas dominated by plastic/void holes
     if (count <= maxSingleArea && plasticRatio > 0.24) continue;
 
-    // Split merged multi-item piles using interior local density + saturation peaks
+    // Split merged multi-item round piles while preserving single elongated items
     if (count > maxSingleArea) {
       const peakCandidates: Array<{ x: number; y: number; score: number }> = [];
-      for (const p of blobPixels) {
+      for (let bi = 0; bi < blobPixels.length; bi++) {
+        const p = blobPixels[bi];
         const dVal = densityMap[p];
         if (dVal < 17) continue;
         const px = p % width;
@@ -792,7 +1192,7 @@ export function detectProduceBlobsFromImageData(
       }
       peakCandidates.sort((a, b) => b.score - a.score);
 
-      const minPeakSep = Math.max(8, Math.round(minDim * 0.14));
+      const minPeakSep = Math.max(10, Math.round(minDim * 0.14));
       const centers: Array<{ x: number; y: number }> = [];
       for (const pc of peakCandidates) {
         let tooClose = false;
@@ -810,17 +1210,16 @@ export function detectProduceBlobsFromImageData(
 
       if (centers.length > 0) {
         const buckets = centers.map(() => ({
-          count: 0,
+          pixels: [] as number[],
           sumX: 0,
           sumY: 0,
           sumSat: 0,
           defects: 0,
-          plastic: 0,
-          maxDist: 0,
         }));
 
         const maxAssignDist = minDim * 0.19;
-        for (const p of blobPixels) {
+        for (let bi = 0; bi < blobPixels.length; bi++) {
+          const p = blobPixels[bi];
           const px = p % width;
           const py = (p / width) | 0;
           let bestIdx = -1;
@@ -834,26 +1233,29 @@ export function detectProduceBlobsFromImageData(
           }
           if (bestIdx !== -1) {
             const b = buckets[bestIdx];
-            b.count++;
+            b.pixels.push(p);
             b.sumX += px;
             b.sumY += py;
             b.sumSat += satArr[p];
-            if (bestDist > b.maxDist) b.maxDist = bestDist;
             if (darkDefectMask[p] === 1 || greenDefectMask[p] === 1) b.defects++;
           }
         }
 
         for (const b of buckets) {
-          if (b.count < minArea) continue;
-          const avgSat = b.sumSat / b.count;
-          const defectRatio = b.defects / Math.max(1, b.count);
+          if (b.pixels.length < minArea) continue;
+          const avgSat = b.sumSat / b.pixels.length;
+          const defectRatio = b.defects / Math.max(1, b.pixels.length);
           const quality = Math.round(Math.max(0, Math.min(98, 76 + avgSat * 22 - defectRatio * 150)));
           if (quality >= 66) {
-            const estRadius = Math.sqrt(b.count / Math.PI) * 1.08;
+            const nx = b.sumX / b.pixels.length / width;
+            const ny = b.sumY / b.pixels.length / height;
+            const nr = Math.min(0.16, Math.max(0.055, (Math.sqrt(b.pixels.length / Math.PI) * 1.08) / minDim));
+            const contour = extractContourFromPixelList(b.pixels, width, height, nx, ny, nr);
             candidates.push({
-              nx: b.sumX / b.count / width,
-              ny: b.sumY / b.count / height,
-              nr: Math.min(0.155, Math.max(0.055, estRadius / minDim)),
+              nx,
+              ny,
+              nr,
+              contour,
               qualityScore: quality,
               qualityTag: profile.qualityHint,
             });
@@ -868,25 +1270,26 @@ export function detectProduceBlobsFromImageData(
     const defectRatio = boxDefects / boxArea;
     const avgSat = sumSat / count;
 
-    const isLongProduce =
-      profile.id === 'bhindi' ||
-      profile.id === 'green-chilli' ||
-      profile.id === 'cucumber' ||
-      profile.id === 'tori' ||
-      profile.id === 'banana';
+    const isLongProduce = Boolean(profile.allowElongatedSingle || profile.id === 'open');
     if (!isLongProduce && aspect > 2.8) continue;
-    if (fillRatio < 0.34) continue;
+    // Elongated curved bananas/chillies occupy less of their axis-aligned bounding box
+    const minFill = isLongProduce ? 0.22 : 0.34;
+    if (fillRatio < minFill) continue;
 
     const qualityScore = Math.round(
       Math.max(0, Math.min(99, 72 + avgSat * 24 + fillRatio * 10 - defectRatio * 160))
     );
 
     if (qualityScore >= 65) {
-      const radiusPx = Math.sqrt(count / Math.PI) * 1.14;
+      const nx = sumX / count / width;
+      const ny = sumY / count / height;
+      const nr = Math.min(maxAllowedRadius, Math.max(0.055, (Math.sqrt(count / Math.PI) * 1.14) / minDim));
+      const contour = extractContourFromPixelList(blobPixels, width, height, nx, ny, nr);
       candidates.push({
-        nx: sumX / count / width,
-        ny: sumY / count / height,
-        nr: Math.min(maxAllowedRadius, Math.max(0.055, radiusPx / minDim)),
+        nx,
+        ny,
+        nr,
+        contour,
         qualityScore,
         qualityTag: profile.qualityHint,
       });
@@ -897,11 +1300,26 @@ export function detectProduceBlobsFromImageData(
   return candidates.slice(0, 8);
 }
 
+function shiftContour(contour: ContourPoint[], dx: number, dy: number): ContourPoint[] {
+  return contour.map((pt) => ({ x: pt.x + dx, y: pt.y + dy }));
+}
+
+function lerpContour(prev: ContourPoint[], target: ContourPoint[], alpha: number): ContourPoint[] {
+  if (prev.length !== target.length) return target;
+  const out = new Array<ContourPoint>(prev.length);
+  for (let i = 0; i < prev.length; i++) {
+    out[i] = {
+      x: prev[i].x + (target[i].x - prev[i].x) * alpha,
+      y: prev[i].y + (target[i].y - prev[i].y) * alpha,
+    };
+  }
+  return out;
+}
+
 /**
- * Hybrid AI-Anchored + 60fps Optical-Flow Multi-Object Tracker:
- * 1. Shifts every active circle at 60fps using exact camera pan optical flow (zero lag).
- * 2. Reconciles cleanly with authoritative AI Vision bounding circles (with in-flight motion compensation).
- * 3. Smoothly refines positions using local visual detections matching the confirmed produce's color model.
+ * Hybrid AI-Anchored + 60fps Shape-Morphing Multi-Object Tracker:
+ * 1. Shifts every item's silhouette contour at 60fps via optical flow.
+ * 2. Morphs each item's 24-vertex outline continuously at 60fps to hug its real shape.
  */
 export class LiveObjectTracker {
   private tracks: TrackedLiveObject[] = [];
@@ -916,8 +1334,8 @@ export class LiveObjectTracker {
     for (const track of this.tracks) {
       track.nx += shiftNx;
       track.ny += shiftNy;
+      track.contour = shiftContour(track.contour, shiftNx, shiftNy);
     }
-    // Prune tracks that completely panned off-screen
     this.tracks = this.tracks.filter(
       (t) => t.nx > -0.1 && t.nx < 1.1 && t.ny > -0.1 && t.ny < 1.1
     );
@@ -930,7 +1348,6 @@ export class LiveObjectTracker {
     nowMs: number
   ) {
     if (aiCircles.length === 0) {
-      // AI saw zero good items -> immediately remove unverified local circles
       this.tracks = [];
       return;
     }
@@ -939,13 +1356,13 @@ export class LiveObjectTracker {
     const nextTracks: TrackedLiveObject[] = [];
 
     for (const ac of aiCircles) {
-      // Shift AI detection from capture timestamp to CURRENT camera frame!
       const curNx = ac.nx + inFlightDeltaNx;
       const curNy = ac.ny + inFlightDeltaNy;
       if (curNx < 0.02 || curNx > 0.98 || curNy < 0.04 || curNy > 0.96) continue;
+      const shiftedContour = shiftContour(ac.contour, inFlightDeltaNx, inFlightDeltaNy);
 
       let bestTrack: TrackedLiveObject | undefined;
-      let bestDist = 0.14;
+      let bestDist = 0.15;
       for (const t of this.tracks) {
         if (matchedTrackIds.has(t.trackId)) continue;
         const d = Math.hypot(t.nx - curNx, t.ny - curNy);
@@ -962,6 +1379,7 @@ export class LiveObjectTracker {
           nx: bestTrack.nx + (curNx - bestTrack.nx) * 0.65,
           ny: bestTrack.ny + (curNy - bestTrack.ny) * 0.65,
           nr: bestTrack.nr + (ac.nr - bestTrack.nr) * 0.6,
+          contour: lerpContour(bestTrack.contour, shiftedContour, 0.62),
           vx: 0,
           vy: 0,
           qualityScore: ac.qualityScore,
@@ -978,12 +1396,13 @@ export class LiveObjectTracker {
           nx: curNx,
           ny: curNy,
           nr: ac.nr,
+          contour: shiftedContour,
           vx: 0,
           vy: 0,
           qualityScore: ac.qualityScore,
           qualityTag: ac.qualityTag,
           source: 'ai',
-          hits: 3, // AI-verified detections appear immediately
+          hits: 3,
           missed: 0,
           lastSeenMs: nowMs,
           aiAnchoredAtMs: nowMs,
@@ -1004,7 +1423,7 @@ export class LiveObjectTracker {
 
     for (const track of this.tracks) {
       let bestIdx = -1;
-      let bestDist = track.source === 'ai' ? 0.1 : 0.13;
+      let bestDist = track.source === 'ai' ? 0.12 : 0.14;
 
       for (let i = 0; i < detections.length; i++) {
         if (matchedDetIndices.has(i)) continue;
@@ -1019,7 +1438,7 @@ export class LiveObjectTracker {
       if (bestIdx !== -1) {
         matchedDetIndices.add(bestIdx);
         const det = detections[bestIdx];
-        const alpha = track.source === 'ai' ? 0.28 : 0.45;
+        const alpha = track.source === 'ai' ? 0.35 : 0.48;
         const nextNx = track.nx + (det.nx - track.nx) * alpha;
         const nextNy = track.ny + (det.ny - track.ny) * alpha;
         const nextNr =
@@ -1030,6 +1449,7 @@ export class LiveObjectTracker {
           nx: nextNx,
           ny: nextNy,
           nr: nextNr,
+          contour: lerpContour(track.contour, det.contour, 0.45),
           qualityScore:
             track.source === 'ai'
               ? track.qualityScore
@@ -1039,7 +1459,6 @@ export class LiveObjectTracker {
           lastSeenMs: nowMs,
         });
       } else if (track.source === 'ai' && nowMs - track.aiAnchoredAtMs < 3600) {
-        // Keep AI-verified track alive & optical-flow-shifted between AI syncs!
         updatedTracks.push({
           ...track,
           missed: Math.min(2, track.missed + 1),
@@ -1056,7 +1475,6 @@ export class LiveObjectTracker {
       for (let i = 0; i < detections.length; i++) {
         if (matchedDetIndices.has(i)) continue;
         const det = detections[i];
-        // Avoid spawning a new local track right on top of an existing AI track
         const overlapsExisting = updatedTracks.some(
           (t) => Math.hypot(t.nx - det.nx, t.ny - det.ny) < Math.max(t.nr, det.nr) * 1.15
         );
@@ -1067,6 +1485,7 @@ export class LiveObjectTracker {
           nx: det.nx,
           ny: det.ny,
           nr: det.nr,
+          contour: det.contour,
           vx: 0,
           vy: 0,
           qualityScore: det.qualityScore,

@@ -138,17 +138,63 @@ CRITICAL EPISTEMIC & ANTI-BACKGROUND RULES:
     const extractJsonObject = (text: string) => {
       const stripped = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
       const start = stripped.indexOf('{');
-      const end = stripped.lastIndexOf('}');
-      if (start === -1 || end === -1 || end <= start) {
+      if (start === -1) {
         throw new Error('Malformed JSON from vision service.');
       }
-      return JSON.parse(stripped.slice(start, end + 1));
+      const end = stripped.lastIndexOf('}');
+      const slice = end > start ? stripped.slice(start, end + 1) : stripped.slice(start);
+      try {
+        return JSON.parse(slice);
+      } catch {
+        // Strip trailing commas if present
+        const noTrailing = slice.replace(/,\s*([}\]])/g, '$1');
+        try {
+          return JSON.parse(noTrailing);
+        } catch {
+          // Repair truncated tail inside an array/object (e.g. truncated mid-detectedCircles)
+          const lastObjEnd = noTrailing.lastIndexOf('}');
+          if (lastObjEnd > 0) {
+            const candidate = noTrailing.slice(0, lastObjEnd + 1);
+            // Balance unclosed brackets/braces cleanly
+            let openBraces = 0;
+            let openBrackets = 0;
+            let inString = false;
+            let escaped = false;
+            for (let i = 0; i < candidate.length; i++) {
+              const ch = candidate[i];
+              if (escaped) {
+                escaped = false;
+                continue;
+              }
+              if (ch === '\\') {
+                escaped = true;
+                continue;
+              }
+              if (ch === '"') {
+                inString = !inString;
+                continue;
+              }
+              if (inString) continue;
+              if (ch === '{') openBraces++;
+              else if (ch === '}') openBraces--;
+              else if (ch === '[') openBrackets++;
+              else if (ch === ']') openBrackets--;
+            }
+            const repaired =
+              candidate.replace(/,\s*$/, '') +
+              ']'.repeat(Math.max(0, openBrackets)) +
+              '}'.repeat(Math.max(0, openBraces));
+            return JSON.parse(repaired);
+          }
+          throw new Error('Malformed JSON from vision service.');
+        }
+      }
     };
 
     const callClaudeVision = async (model: string) => {
       const claudePrompt = `${userPrompt}
 
-Respond with ONLY a raw JSON object matching this exact structure (no markdown fences):
+Respond with ONLY a raw compact single-line JSON object matching this exact structure (no markdown fences):
 {
   "matchStatus": "confirmed" | "different_produce" | "uncertain" | "not_produce",
   "detectedProduceName": "string",
@@ -156,13 +202,13 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
   "varietyHint": "string",
   "confidence": 0-100,
   "visualQualityBadge": "looks_fresh" | "check_closely" | "visible_damage" | "unclear",
-  "visualObservations": ["2 to 3 concise visible facts"],
+  "visualObservations": ["2 concise visible facts"],
   "ripenessEstimate": "string",
-  "cannotVerifyByCamera": ["2 to 3 non-visual checks"],
+  "cannotVerifyByCamera": ["2 non-visual checks"],
   "actionableTouchPrompt": "1 hands-on test",
   "beopariLine": "1 witty street-smart line",
   "detectedCircles": [
-    { "centerX": 4-96, "centerY": 8-92, "radiusPct": 6-32, "reason": "2-4 word visual detail" }
+    { "centerX": 4-96, "centerY": 8-92, "radiusPct": 5-26, "reason": "2-4 word visual detail" }
   ]
 }`;
 
@@ -175,7 +221,7 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
         },
         body: JSON.stringify({
           model,
-          max_tokens: 680,
+          max_tokens: 1400,
           system: systemInstruction,
           messages: [
             {
@@ -358,7 +404,7 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
       if (!rawText) {
         throw new Error('Empty response from Gemini vision service.');
       }
-      return JSON.parse(rawText);
+      return extractJsonObject(rawText);
     };
 
     try {

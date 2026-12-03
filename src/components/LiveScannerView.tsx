@@ -22,9 +22,11 @@ import { logScanRecord, updateScanFeedback } from '../lib/firebase';
 import {
   LiveObjectTracker,
   buildAdaptiveColorModel,
+  buildFallbackEllipseContour,
   detectProduceBlobsFromImageData,
   estimateCameraShift,
   extractLumaBuffer,
+  extractShapeAroundAnchor,
   getVisualProfile,
   type AdaptiveColorModel,
   type AiAnchorCircle,
@@ -40,8 +42,8 @@ interface LiveScannerViewProps {
   onClose: () => void;
 }
 
-const SAMPLE_W = 96;
-const SAMPLE_H = 72;
+const SAMPLE_W = 128;
+const SAMPLE_H = 96;
 const AI_BACKGROUND_INTERVAL_MS = 2100;
 const AI_PAN_REFRESH_INTERVAL_MS = 1300;
 const FIRESTORE_LOG_THROTTLE_MS = 15000;
@@ -177,8 +179,6 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       const rh = mediaH * scale;
       const ox = (vw - rw) / 2;
       const oy = (vh - rh) / 2;
-      const minRendered = Math.min(rw, rh);
-      const maxR = Math.min(vw, vh) * 0.24;
 
       const bottomHudHeight = bottomHudRef.current?.offsetHeight || 110;
       const topSafeY = 104; // Clears header bar + top status pill completely
@@ -193,57 +193,114 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       for (const track of tracks) {
         const cx = ox + track.nx * rw;
         const cy = oy + track.ny * rh;
-        const r = Math.min(maxR, Math.max(22, track.nr * minRendered));
 
-        // Skip circles whose center falls under top/bottom HUD zones
+        // Skip items whose center falls under top/bottom HUD zones
         if (cx < 14 || cx > vw - 14 || cy < topSafeY || cy > bottomSafeY) {
           continue;
         }
 
-        // Outer translucent emerald glow
+        const contourPts =
+          track.contour && track.contour.length >= 3
+            ? track.contour
+            : buildFallbackEllipseContour(
+                track.nx,
+                track.ny,
+                (track.nr * Math.min(mediaW, mediaH)) / mediaW,
+                (track.nr * Math.min(mediaW, mediaH)) / mediaH
+              );
+
+        const screenPts = contourPts.map((pt) => ({
+          x: ox + pt.x * rw,
+          y: Math.max(topSafeY - 6, Math.min(bottomSafeY + 6, oy + pt.y * rh)),
+        }));
+
+        let minY = Number.POSITIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        let minX = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let topPt = screenPts[0];
+        let bottomPt = screenPts[0];
+        let leftPt = screenPts[0];
+        let rightPt = screenPts[0];
+
+        for (const sp of screenPts) {
+          if (sp.y < minY) {
+            minY = sp.y;
+            topPt = sp;
+          }
+          if (sp.y > maxY) {
+            maxY = sp.y;
+            bottomPt = sp;
+          }
+          if (sp.x < minX) {
+            minX = sp.x;
+            leftPt = sp;
+          }
+          if (sp.x > maxX) {
+            maxX = sp.x;
+            rightPt = sp;
+          }
+        }
+
+        // Trace smooth closed quadratic Bezier path hugging the real vegetable/fruit contour
+        const traceSmoothContourPath = () => {
+          const n = screenPts.length;
+          const last = screenPts[n - 1];
+          const first = screenPts[0];
+          ctx.beginPath();
+          ctx.moveTo((last.x + first.x) / 2, (last.y + first.y) / 2);
+          for (let i = 0; i < n; i++) {
+            const curr = screenPts[i];
+            const next = screenPts[(i + 1) % n];
+            const midX = (curr.x + next.x) / 2;
+            const midY = (curr.y + next.y) / 2;
+            ctx.quadraticCurveTo(curr.x, curr.y, midX, midY);
+          }
+          ctx.closePath();
+        };
+
         ctx.save();
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(34, 197, 94, 0.26)';
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+
+        // Subtle translucent emerald tint inside the detected produce silhouette
+        traceSmoothContourPath();
+        ctx.fillStyle = 'rgba(34, 197, 94, 0.11)';
+        ctx.fill();
+
+        // Soft outer emerald glow hugging the item shape
+        traceSmoothContourPath();
+        ctx.strokeStyle = 'rgba(34, 197, 94, 0.28)';
         ctx.lineWidth = 9;
         ctx.stroke();
 
-        // Crisp primary green round border
-        ctx.beginPath();
-        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        // Crisp primary green shape outline
+        traceSmoothContourPath();
         ctx.strokeStyle = '#22C55E';
         ctx.lineWidth = 3.2;
         ctx.stroke();
 
-        // Highway-cam precision corner tick marks on 4 cardinal points of the circle
-        ctx.strokeStyle = '#86EFAC';
-        ctx.lineWidth = 2.2;
-        const tick = 6;
-        const cardinals = [
-          [cx, cy - r - 2, cx, cy - r + tick],
-          [cx, cy + r + 2, cx, cy + r - tick],
-          [cx - r - 2, cy, cx - r + tick, cy],
-          [cx + r + 2, cy, cx + r - tick, cy],
-        ];
-        ctx.beginPath();
-        for (const [x1, y1, x2, y2] of cardinals) {
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
+        // Precision anchor markers at the 4 extreme contour points
+        ctx.fillStyle = '#86EFAC';
+        for (const kp of [topPt, bottomPt, leftPt, rightPt]) {
+          ctx.beginPath();
+          ctx.arc(kp.x, kp.y, 2.6, 0, Math.PI * 2);
+          ctx.fill();
         }
-        ctx.stroke();
 
-        // Non-overlapping label badge
+        // Non-overlapping label badge perched above actual top edge of shape
         const badgeText = `✓ ${activeLabel} · ${track.qualityScore}%`;
         ctx.font = '600 11px "Plus Jakarta Sans", system-ui, sans-serif';
         const metrics = ctx.measureText(badgeText);
         const padX = 7;
         const boxW = metrics.width + padX * 2;
         const boxH = 20;
-        const boxX = Math.max(8, Math.min(vw - boxW - 8, cx - boxW / 2));
+        const centerShapeX = (minX + maxX) / 2;
+        const boxX = Math.max(8, Math.min(vw - boxW - 8, centerShapeX - boxW / 2));
 
-        const aboveY = Math.max(topSafeY - 2, cy - r - boxH - 6);
-        const belowY = Math.min(bottomSafeY - boxH - 2, cy + r + 6);
-        const centerTopY = Math.max(topSafeY - 2, cy - boxH / 2);
+        const aboveY = Math.max(topSafeY - 2, minY - boxH - 6);
+        const belowY = Math.min(bottomSafeY - boxH - 2, maxY + 6);
+        const centerTopY = Math.max(topSafeY - 2, (minY + maxY) / 2 - boxH / 2);
 
         let chosenY: number | null = null;
         if (aboveY >= topSafeY - 2 && !overlapsPlaced(boxX, aboveY, boxW, boxH)) {
@@ -487,13 +544,24 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
           }
 
           const rawCircles = Array.isArray(parsed.detectedCircles) ? parsed.detectedCircles : [];
-          const anchors: AiAnchorCircle[] = rawCircles.map((c) => ({
-            nx: Math.max(0.04, Math.min(0.96, c.centerX / 100)),
-            ny: Math.max(0.08, Math.min(0.92, c.centerY / 100)),
-            nr: Math.max(0.05, Math.min(0.26, (c.radiusPct || 11) / 100)),
-            qualityScore: Math.max(76, Math.min(98, Math.round(parsed.confidence || 88))),
-            qualityTag: c.reason || resolvedProfile.qualityHint,
-          }));
+          const baseAnchors: AiAnchorCircle[] = rawCircles.map((c) => {
+            const nx = Math.max(0.04, Math.min(0.96, c.centerX / 100));
+            const ny = Math.max(0.08, Math.min(0.92, c.centerY / 100));
+            const nr = Math.max(0.05, Math.min(0.26, (c.radiusPct || 11) / 100));
+            return {
+              nx,
+              ny,
+              nr,
+              contour: buildFallbackEllipseContour(
+                nx,
+                ny,
+                (nr * Math.min(SAMPLE_W, SAMPLE_H)) / SAMPLE_W,
+                (nr * Math.min(SAMPLE_W, SAMPLE_H)) / SAMPLE_H
+              ),
+              qualityScore: Math.max(76, Math.min(98, Math.round(parsed.confidence || 88))),
+              qualityTag: c.reason || resolvedProfile.qualityHint,
+            };
+          });
 
           // Compensate for any phone pan movement that happened while AI was thinking
           const panDeltaX = captureMeta
@@ -503,25 +571,43 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
             ? Math.max(-0.35, Math.min(0.35, cumPanYRef.current - captureMeta.panY))
             : 0;
 
-          if (captureMeta?.sampleRgba && anchors.length > 0) {
+          if (captureMeta?.sampleRgba && baseAnchors.length > 0) {
             aiAdaptiveModelRef.current = buildAdaptiveColorModel(
               captureMeta.sampleRgba,
               SAMPLE_W,
               SAMPLE_H,
-              anchors,
+              baseAnchors,
               resolvedProfile
             );
           }
 
+          // Segment true vegetable/fruit silhouette contour around each AI anchor
+          const anchors: AiAnchorCircle[] = baseAnchors.map((a) => ({
+            ...a,
+            contour: captureMeta?.sampleRgba
+              ? extractShapeAroundAnchor(
+                  captureMeta.sampleRgba,
+                  SAMPLE_W,
+                  SAMPLE_H,
+                  a.nx,
+                  a.ny,
+                  a.nr,
+                  resolvedProfile,
+                  aiAdaptiveModelRef.current
+                )
+              : a.contour,
+          }));
+
           aiAnchorReceivedAtRef.current = performance.now();
 
           if (captureMeta?.mode === 'contain' && captureMeta.mediaW && captureMeta.mediaH) {
-            // Static uploaded photo: draw authoritative AI circles directly
+            // Static uploaded photo: draw authoritative shape-hugging contours directly
             const staticTracks: TrackedLiveObject[] = anchors.map((a, idx) => ({
               trackId: idx + 1,
               nx: a.nx,
               ny: a.ny,
               nr: a.nr,
+              contour: a.contour,
               vx: 0,
               vy: 0,
               qualityScore: a.qualityScore,
@@ -889,6 +975,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
               nx: b.nx,
               ny: b.ny,
               nr: b.nr,
+              contour: b.contour,
               vx: 0,
               vy: 0,
               qualityScore: b.qualityScore,
@@ -1010,7 +1097,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
                 Real-Time Mandi Scanner
               </h1>
               <p className="text-sm text-[#D6D0C4] leading-relaxed">
-                Tracks and circles fresh fruits &amp; vegetables live on every video frame—move freely across any sabzi cart with instant green detection rings.
+                Tracks and outlines fresh fruits &amp; vegetables live to match each item&apos;s real shape—move freely across any sabzi cart.
               </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
@@ -1373,8 +1460,8 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
               <span className="text-[11px] sm:text-xs text-[#D6D0C4] text-right tabular-nums">
                 {cameraState === 'live'
                   ? liveAutoEnabled
-                    ? 'Real-time 60fps overlay'
-                    : 'AI sync paused (live rings active)'
+                    ? 'Real-time 60fps shape overlay'
+                    : 'AI sync paused (live shape tracking)'
                   : 'Snapshot inspection'}
               </span>
             </div>
