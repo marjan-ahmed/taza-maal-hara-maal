@@ -57,10 +57,14 @@ async function startServer() {
       return;
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    const anthropicKey = process.env.ANTHROPIC_API_KEY?.trim() || '';
+    const geminiKey = process.env.GEMINI_API_KEY?.trim() || '';
+    const hasAnthropic = Boolean(anthropicKey && anthropicKey !== 'MY_ANTHROPIC_API_KEY');
+    const hasGemini = Boolean(geminiKey && geminiKey !== 'MY_GEMINI_API_KEY');
+
+    if (!hasAnthropic && !hasGemini) {
       res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Check Settings > Secrets.',
+        error: 'Vision API key is not configured on the server. Add ANTHROPIC_API_KEY or GEMINI_API_KEY in Settings > Secrets.',
       });
       return;
     }
@@ -86,15 +90,6 @@ async function startServer() {
       ? body.knownProduceList.slice(0, 35).join(', ')
       : 'tomato, potato, onion, bhindi, green-chilli, mango, banana, apple, guava, watermelon, lemon, ginger, garlic, cucumber, spinach, bitter-gourd, bottle-gourd, brinjal, cauliflower, pomegranate, orange, melon, grapes, papaya, tinde, tori';
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
     const systemInstruction = `You are Chacha Maal-Daar, a street-smart, honest Pakistani sabzi mandi produce selector and visual inspector.
 CRITICAL EPISTEMIC RULES:
 1. NEVER claim to know taste, sweetness, juiciness, aroma, hollowness, or physical softness/firmness from a photograph. Only describe what is visually observable (skin color, sheen, spots, wrinkles, bruising, cracks, stem condition, visible size/shape).
@@ -117,122 +112,210 @@ CRITICAL EPISTEMIC RULES:
       ? `The shopper selected "${selectedName}" (${selectedId}). Inspect this snapshot from their camera. Verify whether it really is ${selectedName}, return tight detectedCircle coordinates around the main item, describe visible surface & color cues honestly, estimate visual ripeness if clear, state what the camera cannot verify, and give one tactile test to perform.`
       : `Open Mandi Scan: Identify what fruit or vegetable is in this snapshot (prefer Pakistani produce names and varieties if recognizable), return tight detectedCircle coordinates around the main item, assess only visible skin/color/surface cues honestly, state what the camera cannot verify, and give one tactile test to perform.`;
 
-    const responseSchema = {
-      type: Type.OBJECT,
-      properties: {
-        matchStatus: {
-          type: Type.STRING,
-          description: 'One of: confirmed, different_produce, uncertain, not_produce',
-        },
-        detectedProduceName: {
-          type: Type.STRING,
-          description: 'Plain name of detected produce, e.g. Tomato (Tamatar) or Unclear Object',
-        },
-        matchedProduceId: {
-          type: Type.STRING,
-          description: 'Matching catalog slug id from the known list, or unknown',
-        },
-        varietyHint: {
-          type: Type.STRING,
-          description: 'Likely Pakistani variety hint if visible, or "Variety unclear from angle"',
-        },
-        confidence: {
-          type: Type.INTEGER,
-          description: 'Visual identification confidence from 0 to 100',
-        },
-        visualQualityBadge: {
-          type: Type.STRING,
-          description: 'One of: looks_fresh, check_closely, visible_damage, unclear',
-        },
-        visualObservations: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '2 to 4 concise factual observations strictly visible in the photo',
-        },
-        ripenessEstimate: {
-          type: Type.STRING,
-          description: 'Visual ripeness estimate with uncertainty caveat if needed',
-        },
-        cannotVerifyByCamera: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '2 to 3 traits camera cannot verify (firmness, smell, internal rot, sweetness)',
-        },
-        actionableTouchPrompt: {
-          type: Type.STRING,
-          description: 'One concrete physical test the shopper should do with their hands or nose now',
-        },
-        beopariLine: {
-          type: Type.STRING,
-          description: 'Short 1-sentence street-smart Beopari remark matching requested tone',
-        },
-        detectedCircle: {
-          type: Type.OBJECT,
-          properties: {
-            centerX: {
-              type: Type.INTEGER,
-              description: 'Horizontal center percentage 0 to 100 from left edge',
-            },
-            centerY: {
-              type: Type.INTEGER,
-              description: 'Vertical center percentage 0 to 100 from top edge',
-            },
-            radiusPct: {
-              type: Type.INTEGER,
-              description: 'Circle radius as percentage 12 to 46 of shorter image edge',
-            },
-          },
-          required: ['centerX', 'centerY', 'radiusPct'],
-        },
-      },
-      required: [
-        'matchStatus',
-        'detectedProduceName',
-        'matchedProduceId',
-        'varietyHint',
-        'confidence',
-        'visualQualityBadge',
-        'visualObservations',
-        'ripenessEstimate',
-        'cannotVerifyByCamera',
-        'actionableTouchPrompt',
-        'beopariLine',
-        'detectedCircle',
-      ],
+    const extractJsonObject = (text: string) => {
+      const stripped = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+      const start = stripped.indexOf('{');
+      const end = stripped.lastIndexOf('}');
+      if (start === -1 || end === -1 || end <= start) {
+        throw new Error('Malformed JSON from vision service.');
+      }
+      return JSON.parse(stripped.slice(start, end + 1));
     };
 
-    const callVisionModel = (model: string, thinkingLevel: ThinkingLevel) =>
-      ai.models.generateContent({
-        model,
-        contents: {
-          parts: [
+    const callClaudeVision = async (model: string) => {
+      const claudePrompt = `${userPrompt}
+
+Respond with ONLY a raw JSON object matching this exact structure (no markdown fences):
+{
+  "matchStatus": "confirmed" | "different_produce" | "uncertain" | "not_produce",
+  "detectedProduceName": "string",
+  "matchedProduceId": "slug from known list or unknown",
+  "varietyHint": "string",
+  "confidence": 0-100,
+  "visualQualityBadge": "looks_fresh" | "check_closely" | "visible_damage" | "unclear",
+  "visualObservations": ["2 to 4 concise visible facts"],
+  "ripenessEstimate": "string",
+  "cannotVerifyByCamera": ["2 to 3 non-visual checks"],
+  "actionableTouchPrompt": "1 hands-on test",
+  "beopariLine": "1 witty street-smart line",
+  "detectedCircle": { "centerX": 0-100, "centerY": 0-100, "radiusPct": 12-46 }
+}`;
+
+      const apiRes = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'x-api-key': anthropicKey,
+          'anthropic-version': '2023-06-01',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 750,
+          system: systemInstruction,
+          messages: [
             {
-              inlineData: {
-                mimeType,
-                data: cleanBase64,
-              },
-            },
-            {
-              text: userPrompt,
+              role: 'user',
+              content: [
+                {
+                  type: 'image',
+                  source: {
+                    type: 'base64',
+                    media_type: mimeType,
+                    data: cleanBase64,
+                  },
+                },
+                {
+                  type: 'text',
+                  text: claudePrompt,
+                },
+              ],
             },
           ],
-        },
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel },
-          responseMimeType: 'application/json',
-          responseSchema,
+        }),
+      });
+
+      if (!apiRes.ok) {
+        const errPayload = await apiRes.text().catch(() => '');
+        const err = new Error(`Anthropic API ${apiRes.status}: ${errPayload.slice(0, 200)}`);
+        (err as Error & { statusCode?: number }).statusCode = apiRes.status;
+        throw err;
+      }
+
+      const payload = (await apiRes.json()) as {
+        content?: Array<{ type?: string; text?: string }>;
+      };
+      const textBlock = payload.content?.find((c) => c.type === 'text')?.text || '';
+      if (!textBlock.trim()) {
+        throw new Error('Empty response from Claude vision service.');
+      }
+      return extractJsonObject(textBlock);
+    };
+
+    const callGeminiVision = async () => {
+      const ai = new GoogleGenAI({
+        apiKey: geminiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
         },
       });
 
-    try {
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          matchStatus: {
+            type: Type.STRING,
+            description: 'One of: confirmed, different_produce, uncertain, not_produce',
+          },
+          detectedProduceName: {
+            type: Type.STRING,
+            description: 'Plain name of detected produce, e.g. Tomato (Tamatar) or Unclear Object',
+          },
+          matchedProduceId: {
+            type: Type.STRING,
+            description: 'Matching catalog slug id from the known list, or unknown',
+          },
+          varietyHint: {
+            type: Type.STRING,
+            description: 'Likely Pakistani variety hint if visible, or "Variety unclear from angle"',
+          },
+          confidence: {
+            type: Type.INTEGER,
+            description: 'Visual identification confidence from 0 to 100',
+          },
+          visualQualityBadge: {
+            type: Type.STRING,
+            description: 'One of: looks_fresh, check_closely, visible_damage, unclear',
+          },
+          visualObservations: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: '2 to 4 concise factual observations strictly visible in the photo',
+          },
+          ripenessEstimate: {
+            type: Type.STRING,
+            description: 'Visual ripeness estimate with uncertainty caveat if needed',
+          },
+          cannotVerifyByCamera: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: '2 to 3 traits camera cannot verify (firmness, smell, internal rot, sweetness)',
+          },
+          actionableTouchPrompt: {
+            type: Type.STRING,
+            description: 'One concrete physical test the shopper should do with their hands or nose now',
+          },
+          beopariLine: {
+            type: Type.STRING,
+            description: 'Short 1-sentence street-smart Beopari remark matching requested tone',
+          },
+          detectedCircle: {
+            type: Type.OBJECT,
+            properties: {
+              centerX: {
+                type: Type.INTEGER,
+                description: 'Horizontal center percentage 0 to 100 from left edge',
+              },
+              centerY: {
+                type: Type.INTEGER,
+                description: 'Vertical center percentage 0 to 100 from top edge',
+              },
+              radiusPct: {
+                type: Type.INTEGER,
+                description: 'Circle radius as percentage 12 to 46 of shorter image edge',
+              },
+            },
+            required: ['centerX', 'centerY', 'radiusPct'],
+          },
+        },
+        required: [
+          'matchStatus',
+          'detectedProduceName',
+          'matchedProduceId',
+          'varietyHint',
+          'confidence',
+          'visualQualityBadge',
+          'visualObservations',
+          'ripenessEstimate',
+          'cannotVerifyByCamera',
+          'actionableTouchPrompt',
+          'beopariLine',
+          'detectedCircle',
+        ],
+      };
+
+      const runGemini = (model: string, thinkingLevel: ThinkingLevel) =>
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: cleanBase64,
+                },
+              },
+              {
+                text: userPrompt,
+              },
+            ],
+          },
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel },
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        });
+
       let response;
       try {
-        response = await callVisionModel('gemini-4-hydrogen', ThinkingLevel.LOW);
+        response = await runGemini('gemini-4-hydrogen', ThinkingLevel.LOW);
       } catch (primaryErr: unknown) {
         const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
         if (primaryMsg.includes('429') || primaryMsg.includes('RESOURCE_EXHAUSTED')) {
-          response = await callVisionModel('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL);
+          response = await runGemini('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL);
         } else {
           throw primaryErr;
         }
@@ -240,26 +323,45 @@ CRITICAL EPISTEMIC RULES:
 
       const rawText = (response.text || '').trim();
       if (!rawText) {
-        res.status(502).json({ error: 'Empty response from vision service. Please retry.' });
-        return;
+        throw new Error('Empty response from Gemini vision service.');
+      }
+      return JSON.parse(rawText);
+    };
+
+    try {
+      let parsed: unknown;
+      if (hasAnthropic) {
+        try {
+          parsed = await callClaudeVision('claude-haiku-4-5-20251001');
+        } catch (claudeErr: unknown) {
+          const code = (claudeErr as Error & { statusCode?: number }).statusCode;
+          if (code === 404 || code === 529) {
+            parsed = await callClaudeVision('claude-sonnet-4-20250514');
+          } else {
+            throw claudeErr;
+          }
+        }
+      } else {
+        parsed = await callGeminiVision();
       }
 
-      const parsed = JSON.parse(rawText);
       res.json(parsed);
     } catch (err: unknown) {
-      console.error('Gemini vision inspect error:', err);
+      console.error('Vision inspect error:', err instanceof Error ? err.message : 'Unknown error');
       const message = err instanceof Error ? err.message : String(err);
-      const status = message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
-        ? 429
-        : message.includes('PERMISSION_DENIED') || message.includes('API_KEY_INVALID')
-        ? 403
-        : 500;
+      const code = (err as Error & { statusCode?: number }).statusCode;
+      const status =
+        code === 429 || message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
+          ? 429
+          : code === 401 || code === 403 || message.includes('PERMISSION_DENIED') || message.includes('API_KEY_INVALID')
+          ? 403
+          : 500;
       res.status(status).json({
         error:
           status === 429
-            ? 'Gemini API quota is exhausted (0 RPM on free tier in this region). Please attach a billing-enabled API key in Settings > Secrets or try again shortly.'
+            ? 'Vision API rate limit reached right now. Wait a moment and tap Check Now.'
             : status === 403
-            ? 'Gemini API key error. Please verify your key in Settings > Secrets.'
+            ? 'Vision API key was rejected. Please verify ANTHROPIC_API_KEY or GEMINI_API_KEY in Settings > Secrets.'
             : 'Could not inspect this snapshot. Try moving closer with clearer light.',
       });
     }
