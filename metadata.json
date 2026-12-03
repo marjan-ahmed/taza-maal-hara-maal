@@ -1,0 +1,6 @@
+{
+  "name": "Taza Maal Hara Maal",
+  "description": "Street-smart Pakistani produce selection coach with real-time AI camera inspection, sensory field guides, and Beopari market wisdom.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

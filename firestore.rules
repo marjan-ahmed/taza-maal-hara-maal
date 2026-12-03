@@ -1,0 +1,178 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Startup connectivity test doc
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // --- Shared Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 6 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDeviceId(id) {
+      return id is string && id.size() >= 24 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isStringListBounded(arr, maxLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 64));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidDeviceWorkspace(data, deviceId) {
+      return data.keys().hasAll([
+          'deviceId', 'savedProduceIds', 'checklistIds', 'checkedIds',
+          'preferredTone', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'deviceId', 'savedProduceIds', 'checklistIds', 'checkedIds',
+          'preferredTone', 'createdAt', 'updatedAt'
+        ])
+        && isValidDeviceId(data.deviceId)
+        && data.deviceId == deviceId
+        && isStringListBounded(data.savedProduceIds, 40)
+        && isStringListBounded(data.checklistIds, 25)
+        && isStringListBounded(data.checkedIds, 25)
+        && data.preferredTone in ['mixed', 'english']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScanRecord(data, deviceId, scanId) {
+      return data.keys().hasAll([
+          'scanId', 'deviceId', 'selectedProduceId', 'detectedProduceName',
+          'varietyHint', 'matchStatus', 'confidence', 'visualSummary',
+          'ripenessStage', 'beopariLine', 'feedback', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'scanId', 'deviceId', 'selectedProduceId', 'detectedProduceName',
+          'varietyHint', 'matchStatus', 'confidence', 'visualSummary',
+          'ripenessStage', 'beopariLine', 'feedback', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.scanId)
+        && data.scanId == scanId
+        && isValidDeviceId(data.deviceId)
+        && data.deviceId == deviceId
+        && data.selectedProduceId is string && data.selectedProduceId.size() <= 64
+        && data.detectedProduceName is string && data.detectedProduceName.size() >= 1 && data.detectedProduceName.size() <= 100
+        && data.varietyHint is string && data.varietyHint.size() <= 120
+        && data.matchStatus in ['confirmed', 'different_produce', 'uncertain', 'not_produce']
+        && data.confidence is number && data.confidence >= 0 && data.confidence <= 100
+        && data.visualSummary is string && data.visualSummary.size() >= 1 && data.visualSummary.size() <= 500
+        && data.ripenessStage is string && data.ripenessStage.size() <= 80
+        && data.beopariLine is string && data.beopariLine.size() <= 240
+        && data.feedback in ['none', 'accurate', 'inaccurate']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommunityTip(data, tipId) {
+      return data.keys().hasAll([
+          'tipId', 'produceId', 'sensoryCategory', 'tipRomanUrdu',
+          'tipEnglish', 'reason', 'city', 'authorAlias',
+          'verificationTier', 'helpfulCount', 'reportCount',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tipId', 'produceId', 'sensoryCategory', 'tipRomanUrdu',
+          'tipEnglish', 'reason', 'city', 'authorAlias',
+          'verificationTier', 'helpfulCount', 'reportCount',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.tipId)
+        && data.tipId == tipId
+        && data.produceId is string && data.produceId.size() >= 2 && data.produceId.size() <= 64 && data.produceId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.sensoryCategory in ['visual', 'touch', 'smell_sound', 'adulteration', 'culinary']
+        && data.tipRomanUrdu is string && data.tipRomanUrdu.size() >= 8 && data.tipRomanUrdu.size() <= 240
+        && data.tipEnglish is string && data.tipEnglish.size() >= 8 && data.tipEnglish.size() <= 240
+        && data.reason is string && data.reason.size() >= 8 && data.reason.size() <= 320
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 48
+        && data.authorAlias is string && data.authorAlias.size() >= 2 && data.authorAlias.size() <= 40
+        && data.verificationTier in ['curated_ustad', 'community_submitted']
+        && data.helpfulCount is int && data.helpfulCount >= 0 && data.helpfulCount <= 100000
+        && data.reportCount is int && data.reportCount >= 0 && data.reportCount <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /devices/{deviceId} {
+      allow get: if isValidDeviceId(deviceId);
+      allow list: if false;
+      allow create: if isValidDeviceId(deviceId)
+        && isValidDeviceWorkspace(incoming(), deviceId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidDeviceId(deviceId)
+        && isValidDeviceWorkspace(incoming(), deviceId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'savedProduceIds', 'checklistIds', 'checkedIds', 'preferredTone', 'updatedAt'
+        ])
+        && incoming().deviceId == existing().deviceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+
+      match /scans/{scanId} {
+        allow get: if isValidDeviceId(deviceId) && isValidId(scanId);
+        allow list: if isValidDeviceId(deviceId) && resource.data.deviceId == deviceId;
+        allow create: if isValidDeviceId(deviceId)
+          && isValidId(scanId)
+          && isValidScanRecord(incoming(), deviceId, scanId)
+          && exists(/databases/$(database)/documents/devices/$(deviceId))
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidDeviceId(deviceId)
+          && isValidId(scanId)
+          && isValidScanRecord(incoming(), deviceId, scanId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['feedback', 'updatedAt'])
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidDeviceId(deviceId) && isValidId(scanId);
+      }
+    }
+
+    match /tips/{tipId} {
+      allow get: if isValidId(tipId);
+      allow list: if resource.data.reportCount < 10000;
+      allow create: if isValidId(tipId)
+        && isValidCommunityTip(incoming(), tipId)
+        && incoming().verificationTier == 'community_submitted'
+        && incoming().helpfulCount == 0
+        && incoming().reportCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(tipId)
+        && isValidCommunityTip(incoming(), tipId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['helpfulCount', 'updatedAt'])
+            && incoming().helpfulCount == existing().helpfulCount + 1)
+          ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['reportCount', 'updatedAt'])
+            && incoming().reportCount == existing().reportCount + 1)
+        );
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,235 @@
+{
+  "entities": {
+    "DeviceWorkspace": {
+      "title": "DeviceWorkspace",
+      "description": "Device-scoped shopping workspace storing saved produce, mandi checklist items, and tone preferences without requiring login.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "savedProduceIds": {
+          "type": "array",
+          "description": "Saved produce item IDs (max 40)."
+        },
+        "checklistIds": {
+          "type": "array",
+          "description": "Active mandi pocket checklist produce IDs (max 25)."
+        },
+        "checkedIds": {
+          "type": "array",
+          "description": "Ticked off checklist produce IDs (max 25)."
+        },
+        "preferredTone": {
+          "type": "string",
+          "enum": ["mixed", "english"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deviceId",
+        "savedProduceIds",
+        "checklistIds",
+        "checkedIds",
+        "preferredTone",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScanRecord": {
+      "title": "ScanRecord",
+      "description": "Ephemeral-photo AI inspection log storing visual quality observations and confidence metadata only (no image bytes).",
+      "type": "object",
+      "properties": {
+        "scanId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "selectedProduceId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "detectedProduceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "varietyHint": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "matchStatus": {
+          "type": "string",
+          "enum": ["confirmed", "different_produce", "uncertain", "not_produce"],
+          "maxLength": 24
+        },
+        "confidence": {
+          "type": "number"
+        },
+        "visualSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "ripenessStage": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "beopariLine": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "feedback": {
+          "type": "string",
+          "enum": ["none", "accurate", "inaccurate"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "scanId",
+        "deviceId",
+        "selectedProduceId",
+        "detectedProduceName",
+        "varietyHint",
+        "matchStatus",
+        "confidence",
+        "visualSummary",
+        "ripenessStage",
+        "beopariLine",
+        "feedback",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CommunityTip": {
+      "title": "CommunityTip",
+      "description": "Structured regional produce selection tip contributed by shoppers or curated as Ustad advice.",
+      "type": "object",
+      "properties": {
+        "tipId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "produceId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "sensoryCategory": {
+          "type": "string",
+          "enum": ["visual", "touch", "smell_sound", "adulteration", "culinary"],
+          "maxLength": 24
+        },
+        "tipRomanUrdu": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 240
+        },
+        "tipEnglish": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 240
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 320
+        },
+        "city": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 48
+        },
+        "authorAlias": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 40
+        },
+        "verificationTier": {
+          "type": "string",
+          "enum": ["curated_ustad", "community_submitted"],
+          "maxLength": 24
+        },
+        "helpfulCount": {
+          "type": "integer"
+        },
+        "reportCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "tipId",
+        "produceId",
+        "sensoryCategory",
+        "tipRomanUrdu",
+        "tipEnglish",
+        "reason",
+        "city",
+        "authorAlias",
+        "verificationTier",
+        "helpfulCount",
+        "reportCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/devices/{deviceId}": {
+      "schema": {
+        "$ref": "#/entities/DeviceWorkspace"
+      },
+      "description": "Device-scoped saved produce and mandi checklist workspace."
+    },
+    "/devices/{deviceId}/scans/{scanId}": {
+      "schema": {
+        "$ref": "#/entities/ScanRecord"
+      },
+      "description": "Inspection logs for a specific device workspace."
+    },
+    "/tips/{tipId}": {
+      "schema": {
+        "$ref": "#/entities/CommunityTip"
+      },
+      "description": "Structured regional produce selection tips."
+    }
+  }
+}
