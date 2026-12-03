@@ -10,10 +10,10 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Simple per-IP in-memory rate limiter (30 vision inspections / 5 min)
+// Simple per-IP in-memory rate limiter (150 live vision frames / 5 min)
 const rateMap = new Map<string, { count: number; resetAt: number }>();
 const RATE_WINDOW_MS = 5 * 60 * 1000;
-const RATE_MAX_REQUESTS = 30;
+const RATE_MAX_REQUESTS = 150;
 
 function checkRateLimit(ip: string): boolean {
   const now = Date.now();
@@ -36,6 +36,10 @@ interface InspectBody {
   selectedProduceName?: string;
   toneMode?: 'mixed' | 'english';
   knownProduceList?: string[];
+  produceCriteria?: {
+    visualChecks?: string[];
+    redFlags?: string[];
+  };
 }
 
 const KNOWN_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -52,7 +56,7 @@ async function startServer() {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     if (!checkRateLimit(clientIp)) {
       res.status(429).json({
-        error: 'Thora saans lein! Too many camera checks in a short window. Please wait a minute and try again.',
+        error: 'Thora saans lein! Live scanner cooled down for a minute — tap Check Now or wait briefly.',
       });
       return;
     }
@@ -90,32 +94,43 @@ async function startServer() {
       ? body.knownProduceList.slice(0, 35).join(', ')
       : 'tomato, potato, onion, bhindi, green-chilli, mango, banana, apple, guava, watermelon, lemon, ginger, garlic, cucumber, spinach, bitter-gourd, bottle-gourd, brinjal, cauliflower, pomegranate, orange, melon, grapes, papaya, tinde, tori';
 
-    const systemInstruction = `You are Chacha Maal-Daar, a street-smart, honest Pakistani sabzi mandi produce selector and visual inspector.
+    const goodCriteria = Array.isArray(body.produceCriteria?.visualChecks)
+      ? body.produceCriteria!.visualChecks.slice(0, 4).map((s) => String(s).slice(0, 120)).join('; ')
+      : '';
+    const redFlagCriteria = Array.isArray(body.produceCriteria?.redFlags)
+      ? body.produceCriteria!.redFlags.slice(0, 4).map((s) => String(s).slice(0, 120)).join('; ')
+      : '';
+
+    const qualityRubric = goodCriteria
+      ? `TARGET PRODUCE VISUAL CRITERIA FOR ${selectedName}: Good indicators = [${goodCriteria}]. Reject/do NOT circle items showing = [${redFlagCriteria}].`
+      : `PRODUCE-SPECIFIC VISUAL QUALITY RULES: Apply the real Pakistani mandi criteria for whichever fruit/veg you spot (e.g., Onions: dry tight neck, crisp unbroken papery skin, no green sprouts/black mold; Tomatoes: even red/blush color, green star calyx, no water-soaked splits/dark sunken spots; Potatoes: dry matte skin, zero green patches or sprouts; Bhindi: small/slim bright green, no dark bruised tips; Mangoes: plump cheeks, golden-yellow blush, no sap burns/wrinkles; Brinjal/Tinde/Tori/Gobhi: spotless firm skin/tight florets).`;
+
+    const systemInstruction = `You are Chacha Maal-Daar, a street-smart Pakistani sabzi mandi real-time produce inspector.
 CRITICAL EPISTEMIC RULES:
-1. NEVER claim to know taste, sweetness, juiciness, aroma, hollowness, or physical softness/firmness from a photograph. Only describe what is visually observable (skin color, sheen, spots, wrinkles, bruising, cracks, stem condition, visible size/shape).
-2. Always list the key physical checks the camera CANNOT verify in "cannotVerifyByCamera" and give 1 specific hands-on test in "actionableTouchPrompt".
-3. Distinguish identification from quality: if the user selected "${selectedName || 'open scan mode'}" (id: "${selectedId || 'none'}"), check whether the photo shows that produce. Set matchStatus to:
+1. NEVER claim to know taste, sweetness, juiciness, aroma, hollowness, or physical softness/firmness from a photograph. Describe strictly what is visually observable.
+2. List physical checks the camera CANNOT verify in "cannotVerifyByCamera" and give 1 specific hands-on test in "actionableTouchPrompt".
+3. Identification check: if the user selected "${selectedName || 'open scan mode'}" (id: "${selectedId || 'none'}"), set matchStatus to:
    - "confirmed" if the matching produce is visible (or if open scan mode clearly sees fruits/vegetables).
    - "different_produce" if the user asked for e.g. Tomato but the photo shows Onion or Potato.
-   - "uncertain" if blurry, too dark, obstructed, or ambiguous.
-   - "not_produce" if the frame shows people, walls, receipts, or non-produce items.
-4. MULTI-ITEM CART SELECTION ("detectedCircles"): Scan the ENTIRE frame (a cart/thela/pile may have many pieces scattered everywhere, not in the center). Find EVERY visible individual piece of the confirmed produce that visually looks GOOD/FRESH (clean skin, good color, no obvious rot/bruises/sprouts/mold) — up to 8 best picks across the frame. For each good piece, return:
-   - "centerX": integer 4..96 (% from left edge of that specific item)
-   - "centerY": integer 8..92 (% from top edge of that specific item)
-   - "radiusPct": integer 6..32 (% of shorter image side tightly wrapping that single piece — smaller 6-12% when many items fill a cart, larger 15-30% for close-ups)
-   - "reason": 2-4 words explaining why it looks visually good (e.g., "Clean glossy skin", "Dry tight neck", "Even red color")
-   If matchStatus is NOT "confirmed", or if NO pieces look visibly good, return an empty array [].
-5. Use Pakistani context where appropriate (e.g., Desi vs Farmi tomato, Sindhri/Chaunsa mango, tender slim bhindi, Sindhi laal pyaaz, tinde, tori).
-6. Matched produce ID MUST be one of [${knownCatalog}] or "unknown" if not in that list.
-7. Tone mode is "${toneMode}": ${
+   - "uncertain" if too blurry, dark, or ambiguous.
+   - "not_produce" if no produce is visible.
+4. ${qualityRubric}
+5. MULTI-ITEM LIVE CART SELECTION ("detectedCircles"): Scan the ENTIRE frame (including corners and edges—never just center). Circle ONLY the individual pieces that pass the visual quality standards above (up to 8 best picks). Skip/leave uncircled any bruised, sprouted, split, moldy, shriveled, or off-quality pieces. For each GOOD piece:
+   - "centerX": integer 4..96 (% from left of that exact piece)
+   - "centerY": integer 8..92 (% from top of that exact piece)
+   - "radiusPct": integer 6..32 (% of shorter frame side tightly wrapping that piece)
+   - "reason": 2-4 words citing the specific produce detail (e.g., "Tight dry neck", "Even red + calyx", "Slim bright green")
+   If matchStatus is NOT "confirmed" or NO pieces pass quality standards, return [].
+6. Matched produce ID MUST be one of [${knownCatalog}] or "unknown".
+7. Tone mode "${toneMode}": ${
       toneMode === 'mixed'
-        ? 'Write "beopariLine" in crisp, witty Pakistani Roman Urdu + English (e.g., "Yeh hari circle wale daane zabardast lag rahe hain, ab haath se check karo!"). Keep visualObservations in clear English.'
-        : 'Write "beopariLine" in crisp, witty Pakistani-English market banter.'
+        ? 'Write "beopariLine" in crisp Roman Urdu + English (e.g., "Hari circle wale daane clean lag rahe hain, ab haath se check karo!").'
+        : 'Write "beopariLine" in crisp Pakistani-English market banter.'
     }`;
 
     const userPrompt = selectedName
-      ? `The shopper selected "${selectedName}" (${selectedId}) and pointed at a cart or pile. Scan the whole image, verify whether ${selectedName} is present, find all individual pieces that visually look good/fresh and circle each one in "detectedCircles", state what the camera cannot verify, and give one tactile test to perform.`
-      : `Open Mandi Scan: Scan the whole cart or pile, identify the fruit or vegetable shown (prefer Pakistani produce names/varieties), find all individual pieces that visually look good/fresh and circle each one in "detectedCircles", state what the camera cannot verify, and give one tactile test to perform.`;
+      ? `LIVE CART SCAN for "${selectedName}" (${selectedId}). Scan the entire frame (even while moving), apply the exact visual standards for ${selectedName}, and circle ONLY the clean, good-quality pieces in "detectedCircles".`
+      : `LIVE OPEN CART SCAN: Identify the produce across the frame, apply its specific Pakistani mandi visual quality criteria, and circle ONLY the clean, good-quality pieces in "detectedCircles".`;
 
     const extractJsonObject = (text: string) => {
       const stripped = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
@@ -138,13 +153,13 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
   "varietyHint": "string",
   "confidence": 0-100,
   "visualQualityBadge": "looks_fresh" | "check_closely" | "visible_damage" | "unclear",
-  "visualObservations": ["2 to 4 concise visible facts"],
+  "visualObservations": ["2 to 3 concise visible facts"],
   "ripenessEstimate": "string",
   "cannotVerifyByCamera": ["2 to 3 non-visual checks"],
   "actionableTouchPrompt": "1 hands-on test",
   "beopariLine": "1 witty street-smart line",
   "detectedCircles": [
-    { "centerX": 4-96, "centerY": 8-92, "radiusPct": 6-32, "reason": "2-4 word visual cue" }
+    { "centerX": 4-96, "centerY": 8-92, "radiusPct": 6-32, "reason": "2-4 word visual detail" }
   ]
 }`;
 
@@ -157,7 +172,7 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
         },
         body: JSON.stringify({
           model,
-          max_tokens: 950,
+          max_tokens: 680,
           system: systemInstruction,
           messages: [
             {
@@ -326,7 +341,7 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
 
       let response;
       try {
-        response = await runGemini('gemini-4-hydrogen', ThinkingLevel.LOW);
+        response = await runGemini('gemini-4-hydrogen', ThinkingLevel.MINIMAL);
       } catch (primaryErr: unknown) {
         const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
         if (primaryMsg.includes('429') || primaryMsg.includes('RESOURCE_EXHAUSTED')) {

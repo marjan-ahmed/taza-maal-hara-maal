@@ -37,19 +37,60 @@ interface MediaGeometry {
   mode: 'cover' | 'contain';
 }
 
-const STEADY_TARGET_MS = 1000;
-const SAMPLE_INTERVAL_MS = 150;
-const STEADY_MAD_THRESHOLD = 9.0;
-const SCENE_SHIFT_MAD_THRESHOLD = 16.5;
-const LIVE_COOLDOWN_MS = 3200;
+const FLOW_SAMPLE_MS = 85;
+const LIVE_REFRESH_DELAY_MS = 1500;
+const FIRESTORE_LOG_THROTTLE_MS = 15000;
+
+/**
+ * Fast 64x48 translational optical-flow estimator (< 0.3ms).
+ * Estimates how much the camera panned (dxPct, dyPct) so green circles stay
+ * visually anchored over moving produce between live AI updates.
+ */
+function estimateFramePanPct(prev: Uint8Array, curr: Uint8Array): { dxPct: number; dyPct: number } {
+  const w = 64;
+  const h = 48;
+  let bestDx = 0;
+  let bestDy = 0;
+  let bestSad = Number.POSITIVE_INFINITY;
+
+  for (let dy = -6; dy <= 6; dy += 2) {
+    for (let dx = -6; dx <= 6; dx += 2) {
+      let sad = 0;
+      let count = 0;
+      for (let y = 8; y < h - 8; y += 2) {
+        const ny = y + dy;
+        const rowPrev = y * w;
+        const rowCurr = ny * w;
+        for (let x = 8; x < w - 8; x += 2) {
+          sad += Math.abs(curr[rowCurr + x + dx] - prev[rowPrev + x]);
+          count += 1;
+        }
+      }
+      const avgSad = sad / count;
+      // Slight tie-breaker toward 0 shift to prevent micro-jitter when still
+      const penalized = avgSad + (dx === 0 && dy === 0 ? 0 : 0.35);
+      if (penalized < bestSad) {
+        bestSad = penalized;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+
+  // If curr[x + dx] matches prev[x], the object moved by +dx pixels on screen
+  return {
+    dxPct: (bestDx / w) * 100,
+    dyPct: (bestDy / h) * 100,
+  };
+}
 
 function computeCirclePosition(
   circle: DetectedCircle,
   geom: MediaGeometry
 ): { left: number; top: number; radius: number } {
   const { vw, vh, mediaW, mediaH, mode } = geom;
-  const cxPct = Math.min(96, Math.max(4, circle.centerX));
-  const cyPct = Math.min(92, Math.max(8, circle.centerY));
+  const cxPct = Math.min(97, Math.max(3, circle.centerX));
+  const cyPct = Math.min(93, Math.max(7, circle.centerY));
   const rPct = Math.min(34, Math.max(6, circle.radiusPct));
 
   if (vw <= 0 || vh <= 0 || mediaW <= 0 || mediaH <= 0) {
@@ -93,11 +134,11 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
   const [liveAutoEnabled, setLiveAutoEnabled] = useState(true);
   const [detailsExpanded, setDetailsExpanded] = useState(false);
 
-  const [steadyProgress, setSteadyProgress] = useState(0);
   const [lowLightHint, setLowLightHint] = useState(false);
   const [isInspecting, setIsInspecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<InspectionResult | null>(null);
+  const [trackedCircles, setTrackedCircles] = useState<DetectedCircle[]>([]);
   const [lastScanId, setLastScanId] = useState<string | null>(null);
   const [feedbackGiven, setFeedbackGiven] = useState<'none' | 'accurate' | 'inaccurate'>('none');
   const [uploadedPreviewUrl, setUploadedPreviewUrl] = useState<string | null>(null);
@@ -115,18 +156,14 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevLumaFrameRef = useRef<Uint8Array | null>(null);
-  const steadyMsRef = useRef<number>(0);
-  const motionFramesRef = useRef<number>(0);
-  const autoTriggeredHoldRef = useRef<boolean>(false);
+  const inFlightRef = useRef<boolean>(false);
   const lastInspectEndRef = useRef<number>(0);
-  const hasResultRef = useRef<boolean>(false);
+  const lastLoggedAtRef = useRef<number>(0);
+  const lastLoggedProduceRef = useRef<string>('');
+  const selectionVersionRef = useRef<number>(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectedProduce = selectedId === 'open' ? undefined : getProduceById(selectedId);
-
-  useEffect(() => {
-    hasResultRef.current = Boolean(result);
-  }, [result]);
 
   useEffect(() => {
     const updateViewport = () => {
@@ -166,10 +203,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       setErrorMsg(null);
       setCameraState('starting');
       prevLumaFrameRef.current = null;
-      steadyMsRef.current = 0;
-      motionFramesRef.current = 0;
-      autoTriggeredHoldRef.current = false;
-      setSteadyProgress(0);
+      lastInspectEndRef.current = 0;
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setCameraState('denied');
@@ -228,7 +262,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
           }
         })
         .catch(() => {
-          // Safari does not support permissions.query('camera') — keep 1-tap button ready
+          // Safari fallback: user taps Start Full-Screen Camera once
         });
     }
 
@@ -253,11 +287,14 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
   };
 
   const runVisionInspection = useCallback(
-    async (base64Image: string, mimeType = 'image/jpeg') => {
+    async (base64Image: string, mimeType = 'image/jpeg', forceLog = false) => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
+      const callSelectionVersion = selectionVersionRef.current;
+
       setIsInspecting(true);
       setErrorMsg(null);
       setFeedbackGiven('none');
-      setLastScanId(null);
 
       try {
         const res = await fetch('/api/vision/inspect', {
@@ -270,6 +307,12 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
             selectedProduceName: selectedProduce ? `${selectedProduce.nameEn} (${selectedProduce.nameRomanUrdu})` : '',
             toneMode,
             knownProduceList: PRODUCE_CATALOG.map((p) => p.id),
+            produceCriteria: selectedProduce
+              ? {
+                  visualChecks: selectedProduce.sensoryGuide.visualChecks,
+                  redFlags: selectedProduce.sensoryGuide.redFlags,
+                }
+              : undefined,
           }),
         });
 
@@ -281,46 +324,72 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
           throw new Error(data?.error || 'Could not inspect this image.');
         }
 
+        // Ignore stale in-flight response if user switched produce target mid-request
+        if (callSelectionVersion !== selectionVersionRef.current) {
+          return;
+        }
+
         const parsed = data as InspectionResult;
         setResult(parsed);
 
-        try {
-          const newScanId = await logScanRecord(deviceId, parsed, selectedProduce?.id || '');
-          setLastScanId(newScanId);
-        } catch (dbErr) {
-          console.error('Failed to persist scan log:', dbErr);
+        const incomingCircles: DetectedCircle[] =
+          parsed.matchStatus === 'confirmed'
+            ? parsed.detectedCircles && parsed.detectedCircles.length > 0
+              ? parsed.detectedCircles
+              : parsed.detectedCircle && parsed.visualQualityBadge !== 'visible_damage'
+              ? [parsed.detectedCircle]
+              : []
+            : [];
+        setTrackedCircles(incomingCircles);
+
+        const now = Date.now();
+        const shouldLog =
+          forceLog ||
+          parsed.matchedProduceId !== lastLoggedProduceRef.current ||
+          now - lastLoggedAtRef.current >= FIRESTORE_LOG_THROTTLE_MS;
+
+        if (shouldLog && parsed.matchStatus === 'confirmed') {
+          lastLoggedAtRef.current = now;
+          lastLoggedProduceRef.current = parsed.matchedProduceId;
+          logScanRecord(deviceId, parsed, selectedProduce?.id || '')
+            .then((newScanId) => setLastScanId(newScanId))
+            .catch((dbErr) => console.error('Failed to persist scan log:', dbErr));
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Inspection failed. Try again.');
       } finally {
         lastInspectEndRef.current = Date.now();
+        inFlightRef.current = false;
         setIsInspecting(false);
       }
     },
     [deviceId, selectedProduce, toneMode]
   );
 
-  const captureVideoAndInspect = useCallback(async () => {
-    const video = videoRef.current;
-    if (!video || video.videoWidth === 0 || video.videoHeight === 0 || isInspecting) return;
+  const captureVideoAndInspect = useCallback(
+    async (forceLog = false) => {
+      const video = videoRef.current;
+      if (!video || video.videoWidth === 0 || video.videoHeight === 0 || inFlightRef.current) return;
 
-    const maxDim = 640;
-    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
-    const width = Math.round(video.videoWidth * scale);
-    const height = Math.round(video.videoHeight * scale);
+      const maxDim = 512;
+      const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+      const width = Math.round(video.videoWidth * scale);
+      const height = Math.round(video.videoHeight * scale);
 
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
 
-    ctx.drawImage(video, 0, 0, width, height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-    await runVisionInspection(dataUrl, 'image/jpeg');
-  }, [isInspecting, runVisionInspection]);
+      ctx.drawImage(video, 0, 0, width, height);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.74);
+      await runVisionInspection(dataUrl, 'image/jpeg', forceLog);
+    },
+    [runVisionInspection]
+  );
 
-  // Live continuous steady-hold & scene-change detector
+  // Continuous Real-Time Optical-Flow + Live AI Tracking Loop (works whether camera moves or stays still)
   useEffect(() => {
     if (cameraState !== 'live') return;
 
@@ -331,10 +400,17 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       sampleCanvasRef.current = c;
     }
 
+    // Fire the initial live inspection immediately once stream opens (no waiting to hold steady!)
+    const initialKick = window.setTimeout(() => {
+      if (liveAutoEnabled && !inFlightRef.current) {
+        void captureVideoAndInspect(false);
+      }
+    }, 260);
+
     const timer = window.setInterval(() => {
       const video = videoRef.current;
       const canvas = sampleCanvasRef.current;
-      if (!video || !canvas || video.videoWidth === 0 || isInspecting) return;
+      if (!video || !canvas || video.videoWidth === 0) return;
 
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
@@ -352,84 +428,66 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       }
 
       const avgLuma = lumaSum / totalPixels;
-      setLowLightHint(avgLuma < 32);
+      setLowLightHint(avgLuma < 30);
 
       const prev = prevLumaFrameRef.current;
       prevLumaFrameRef.current = currLuma;
-      if (!prev) return;
 
-      let diffSum = 0;
-      for (let p = 0; p < totalPixels; p += 1) {
-        diffSum += Math.abs(currLuma[p] - prev[p]);
-      }
-      const mad = diffSum / totalPixels;
-
-      // Clear stale green/amber circle when user moves camera to a new vegetable
-      if (mad > SCENE_SHIFT_MAD_THRESHOLD) {
-        motionFramesRef.current += 1;
-        if (motionFramesRef.current >= 2 && liveAutoEnabled) {
-          autoTriggeredHoldRef.current = false;
-          if (hasResultRef.current) {
-            setResult(null);
-            setDetailsExpanded(false);
-          }
+      // Shift active green circles in real time as camera moves so circles track with the cart
+      if (prev) {
+        const { dxPct, dyPct } = estimateFramePanPct(prev, currLuma);
+        if (dxPct !== 0 || dyPct !== 0) {
+          setTrackedCircles((prevCircles) => {
+            if (prevCircles.length === 0) return prevCircles;
+            return prevCircles
+              .map((c) => ({
+                ...c,
+                centerX: c.centerX + dxPct,
+                centerY: c.centerY + dyPct,
+              }))
+              .filter((c) => c.centerX >= -6 && c.centerX <= 106 && c.centerY >= -6 && c.centerY <= 106);
+          });
         }
-      } else {
-        motionFramesRef.current = 0;
       }
 
-      if (!liveAutoEnabled || autoTriggeredHoldRef.current) {
-        return;
+      // Continuous live polling regardless of camera motion
+      if (
+        liveAutoEnabled &&
+        !inFlightRef.current &&
+        avgLuma >= 18 &&
+        lastInspectEndRef.current > 0 &&
+        Date.now() - lastInspectEndRef.current >= LIVE_REFRESH_DELAY_MS
+      ) {
+        void captureVideoAndInspect(false);
       }
+    }, FLOW_SAMPLE_MS);
 
-      const cooldownOk = Date.now() - lastInspectEndRef.current >= LIVE_COOLDOWN_MS;
-      if (!cooldownOk) {
-        setSteadyProgress(0);
-        return;
-      }
-
-      if (mad < STEADY_MAD_THRESHOLD && avgLuma >= 24) {
-        steadyMsRef.current = Math.min(STEADY_TARGET_MS, steadyMsRef.current + SAMPLE_INTERVAL_MS);
-        const pct = Math.round((steadyMsRef.current / STEADY_TARGET_MS) * 100);
-        setSteadyProgress(pct);
-
-        if (steadyMsRef.current >= STEADY_TARGET_MS) {
-          autoTriggeredHoldRef.current = true;
-          steadyMsRef.current = 0;
-          setSteadyProgress(100);
-          void captureVideoAndInspect();
-        }
-      } else {
-        steadyMsRef.current = Math.max(0, steadyMsRef.current - SAMPLE_INTERVAL_MS * 2);
-        setSteadyProgress(Math.round((steadyMsRef.current / STEADY_TARGET_MS) * 100));
-      }
-    }, SAMPLE_INTERVAL_MS);
-
-    return () => window.clearInterval(timer);
-  }, [cameraState, isInspecting, liveAutoEnabled, captureVideoAndInspect]);
+    return () => {
+      window.clearTimeout(initialKick);
+      window.clearInterval(timer);
+    };
+  }, [cameraState, liveAutoEnabled, captureVideoAndInspect]);
 
   const handleManualCheckNow = () => {
-    autoTriggeredHoldRef.current = true;
-    steadyMsRef.current = 0;
-    setSteadyProgress(0);
     if (cameraState === 'live') {
-      void captureVideoAndInspect();
+      void captureVideoAndInspect(true);
     } else if (uploadedPreviewUrl) {
-      void runVisionInspection(uploadedPreviewUrl, 'image/jpeg');
+      void runVisionInspection(uploadedPreviewUrl, 'image/jpeg', true);
     }
   };
 
   const handleScanAnother = () => {
     setResult(null);
+    setTrackedCircles([]);
     setDetailsExpanded(false);
     setErrorMsg(null);
     setFeedbackGiven('none');
-    autoTriggeredHoldRef.current = false;
-    steadyMsRef.current = 0;
-    setSteadyProgress(0);
+    lastInspectEndRef.current = 0;
     if (cameraState === 'fallback_image') {
       setUploadedPreviewUrl(null);
       setCameraState('prompt');
+    } else if (cameraState === 'live') {
+      void captureVideoAndInspect(true);
     }
   };
 
@@ -452,14 +510,15 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         ctx.drawImage(img, 0, 0, w, h);
-        const compressed = canvas.toDataURL('image/jpeg', 0.84);
+        const compressed = canvas.toDataURL('image/jpeg', 0.82);
         stopStream();
         setGeometry((prev) => ({ ...prev, mediaW: w, mediaH: h, mode: 'contain' }));
         setUploadedPreviewUrl(compressed);
         setCameraState('fallback_image');
         setResult(null);
+        setTrackedCircles([]);
         setDetailsExpanded(false);
-        void runVisionInspection(compressed, 'image/jpeg');
+        void runVisionInspection(compressed, 'image/jpeg', true);
       };
       img.src = rawUrl;
     };
@@ -483,16 +542,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       ? getProduceById(result.matchedProduceId)
       : undefined;
 
-  const goodCirclesRaw: DetectedCircle[] =
-    result && result.matchStatus === 'confirmed'
-      ? result.detectedCircles && result.detectedCircles.length > 0
-        ? result.detectedCircles
-        : result.detectedCircle && result.visualQualityBadge !== 'visible_damage'
-        ? [result.detectedCircle]
-        : []
-      : [];
-
-  const positionedGoodCircles = goodCirclesRaw.map((c) => ({
+  const positionedGoodCircles = trackedCircles.map((c) => ({
     ...computeCirclePosition(c, geometry),
     reason: c.reason,
   }));
@@ -561,7 +611,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
                 Full-Screen Live Mandi Scanner
               </h1>
               <p className="text-sm text-[#D6D0C4] leading-relaxed">
-                Point your rear camera at a cart or pile of onions, tomatoes, or mangoes. All fresh, good-looking pieces are automatically circled in green.
+                Move your camera freely across any sabzi cart. Good-quality onions, tomatoes, bhindi, or mangoes are circled live in green using their real selection rules.
               </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
@@ -571,7 +621,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
                 className="h-12 px-6 rounded-xl bg-[#157A42] text-white text-sm font-semibold hover:bg-[#1A9450] transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Camera className="w-4 h-4" />
-                Start Full-Screen Camera
+                Start Live Camera
               </button>
               <button
                 type="button"
@@ -589,7 +639,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       {cameraState === 'starting' && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#0D0C0A]">
           <RefreshCw className="w-7 h-7 animate-spin text-[#22C55E]" />
-          <p className="text-sm text-[#D6D0C4]">Opening full-screen camera...</p>
+          <p className="text-sm text-[#D6D0C4]">Opening full-screen live camera...</p>
         </div>
       )}
 
@@ -642,11 +692,12 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
             aria-label="Target produce to verify"
             value={selectedId}
             onChange={(e) => {
+              selectionVersionRef.current += 1;
               setSelectedId(e.target.value);
               setResult(null);
+              setTrackedCircles([]);
               setDetailsExpanded(false);
-              autoTriggeredHoldRef.current = false;
-              lastInspectEndRef.current = 0;
+              lastInspectEndRef.current = Date.now() - LIVE_REFRESH_DELAY_MS;
             }}
             className="h-10 max-w-[190px] sm:max-w-[260px] px-3 rounded-xl bg-black/65 border border-white/20 text-xs sm:text-sm font-medium text-white focus:outline-none focus:border-[#22C55E]"
           >
@@ -667,17 +718,17 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
               type="button"
               onClick={() => {
                 setLiveAutoEnabled((prev) => !prev);
-                autoTriggeredHoldRef.current = false;
+                lastInspectEndRef.current = Date.now() - LIVE_REFRESH_DELAY_MS;
               }}
-              aria-label={liveAutoEnabled ? 'Pause live auto-scan' : 'Resume live auto-scan'}
+              aria-label={liveAutoEnabled ? 'Pause live tracking' : 'Resume live tracking'}
               className={`h-10 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                 liveAutoEnabled
-                  ? 'bg-[#157A42]/85 border-[#22C55E] text-white'
+                  ? 'bg-[#157A42]/90 border-[#22C55E] text-white'
                   : 'bg-black/55 border-white/20 text-[#D6D0C4]'
               }`}
             >
               {liveAutoEnabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{liveAutoEnabled ? 'Live Auto' : 'Paused'}</span>
+              <span className="hidden sm:inline">{liveAutoEnabled ? 'LIVE' : 'Paused'}</span>
             </button>
           )}
           {cameraState === 'live' && torchSupported && (
@@ -723,33 +774,33 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       {/* Subtle Open Full-Cart Corner Brackets (No Center Circle) */}
       {(cameraState === 'live' || cameraState === 'fallback_image') && (
         <div className="pointer-events-none absolute inset-x-4 top-16 bottom-28 z-10">
-          <span className="absolute top-0 left-0 w-6 h-6 border-t-2 border-l-2 border-white/45 rounded-tl-lg" />
-          <span className="absolute top-0 right-0 w-6 h-6 border-t-2 border-r-2 border-white/45 rounded-tr-lg" />
-          <span className="absolute bottom-0 left-0 w-6 h-6 border-b-2 border-l-2 border-white/45 rounded-bl-lg" />
-          <span className="absolute bottom-0 right-0 w-6 h-6 border-b-2 border-r-2 border-white/45 rounded-br-lg" />
+          <span className="absolute top-0 left-0 w-6 h-6 border-t-2 border-l-2 border-white/40 rounded-tl-lg" />
+          <span className="absolute top-0 right-0 w-6 h-6 border-t-2 border-r-2 border-white/40 rounded-tr-lg" />
+          <span className="absolute bottom-0 left-0 w-6 h-6 border-b-2 border-l-2 border-white/40 rounded-bl-lg" />
+          <span className="absolute bottom-0 right-0 w-6 h-6 border-b-2 border-r-2 border-white/40 rounded-br-lg" />
 
-          {(!result || isInspecting) && (
-            <div className="flex justify-center pt-1">
-              <span className="px-3 py-1 rounded-lg bg-black/65 text-xs font-medium text-white border border-white/10">
-                {isInspecting
-                  ? 'Scanning entire cart for good picks…'
-                  : selectedProduce
-                  ? `Point at ${selectedProduce.nameEn} (${selectedProduce.nameRomanUrdu}) pile`
-                  : steadyProgress > 20
-                  ? `Scanning steady frame (${steadyProgress}%)`
-                  : 'Point camera across the sabzi cart'}
-              </span>
-            </div>
-          )}
+          <div className="flex justify-center pt-1">
+            <span className="px-3 py-1 rounded-lg bg-black/60 text-xs font-medium text-white border border-white/10">
+              {isInspecting
+                ? selectedProduce
+                  ? `Checking ${selectedProduce.nameEn} quality live…`
+                  : 'Checking cart live…'
+                : positionedGoodCircles.length > 0
+                ? `${positionedGoodCircles.length} good ${matchedGuide?.nameEn || 'pick'}${positionedGoodCircles.length === 1 ? '' : 's'} circled`
+                : selectedProduce
+                ? `Pan across ${selectedProduce.nameEn} (${selectedProduce.nameRomanUrdu}) — good pieces circle live`
+                : 'Pan across the sabzi cart — good pieces circle live'}
+            </span>
+          </div>
         </div>
       )}
 
-      {/* Multi-Item Live Green Round Borders Around Every Good Piece in the Cart */}
+      {/* Multi-Item Live Green Round Borders Tracking Across the Frame */}
       {(cameraState === 'live' || cameraState === 'fallback_image') &&
         positionedGoodCircles.map((circle, idx) => (
           <div
-            key={`${circle.left}-${circle.top}-${idx}`}
-            className="pointer-events-none fixed z-20 transition-all duration-300 ease-out"
+            key={idx}
+            className="pointer-events-none fixed z-20 transition-[left,top,width,height] duration-100 ease-linear"
             style={{
               left: `${circle.left - circle.radius}px`,
               top: `${circle.top - circle.radius}px`,
@@ -762,13 +813,13 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
               style={{
                 border: '3.5px solid #22C55E',
                 boxShadow:
-                  '0 0 0 4px rgba(34, 197, 94, 0.22), 0 0 22px rgba(34, 197, 94, 0.6), inset 0 0 12px rgba(34, 197, 94, 0.14)',
+                  '0 0 0 4px rgba(34, 197, 94, 0.24), 0 0 22px rgba(34, 197, 94, 0.6), inset 0 0 12px rgba(34, 197, 94, 0.14)',
               }}
             />
             <div className="absolute -top-6 left-1/2 -translate-x-1/2 whitespace-nowrap">
               <span className="px-2 py-0.5 rounded-md bg-[#157A42] text-white text-[11px] font-semibold shadow-md">
-                {positionedGoodCircles.length <= 3 && circle.reason
-                  ? `✓ ${circle.reason}`
+                {circle.reason
+                  ? `✓ ${positionedGoodCircles.length <= 4 ? circle.reason : `#${idx + 1} · ${circle.reason}`}`
                   : `✓ #${idx + 1}`}
               </span>
             </div>
@@ -776,8 +827,8 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         ))}
 
       {/* Low-Light Hint */}
-      {lowLightHint && cameraState === 'live' && !result && (
-        <div className="pointer-events-none absolute top-16 inset-x-4 text-center z-20">
+      {lowLightHint && cameraState === 'live' && (
+        <div className="pointer-events-none absolute top-24 inset-x-4 text-center z-20">
           <span className="inline-block px-3 py-1 rounded-lg bg-black/75 text-xs text-[#FCD34D]">
             Roshni kam hai — turn on torch or move near light
           </span>
@@ -936,7 +987,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
                   className="h-12 px-5 rounded-xl bg-[#157A42] text-white text-sm font-semibold hover:bg-[#1A9450] disabled:opacity-60 transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
                 >
                   <Camera className="w-4 h-4" />
-                  {isInspecting ? 'Inspecting...' : 'Check Now'}
+                  {isInspecting ? 'Updating…' : 'Check Now'}
                 </button>
                 {result && (
                   <button
@@ -944,7 +995,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
                     onClick={handleScanAnother}
                     className="h-12 px-4 rounded-xl bg-white/12 border border-white/20 text-sm font-medium text-white hover:bg-white/20 transition-colors whitespace-nowrap cursor-pointer"
                   >
-                    Scan Another
+                    Refresh
                   </button>
                 )}
               </div>
@@ -952,11 +1003,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
               <span className="text-[11px] sm:text-xs text-[#D6D0C4] text-right tabular-nums">
                 {cameraState === 'live'
                   ? liveAutoEnabled
-                    ? isInspecting
-                      ? 'Checking item…'
-                      : steadyProgress > 0
-                      ? `Holding steady: ${steadyProgress}%`
-                      : 'Live auto-ring active'
+                    ? 'Continuous live tracking'
                     : 'Auto-scan paused'
                   : 'Snapshot inspection'}
               </span>
