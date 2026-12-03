@@ -48,6 +48,12 @@ export interface ProduceItem {
 
 export type MatchStatus = 'confirmed' | 'different_produce' | 'uncertain' | 'not_produce';
 
+export interface DetectedCircle {
+  centerX: number;
+  centerY: number;
+  radiusPct: number;
+}
+
 export interface InspectionResult {
   matchStatus: MatchStatus;
   detectedProduceName: string;
@@ -60,6 +66,7 @@ export interface InspectionResult {
   cannotVerifyByCamera: string[];
   actionableTouchPrompt: string;
   beopariLine: string;
+  detectedCircle?: DetectedCircle;
 }
 
 export interface DeviceWorkspace {

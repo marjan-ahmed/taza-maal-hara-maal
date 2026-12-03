@@ -83,8 +83,8 @@ async function startServer() {
     const selectedId = typeof body.selectedProduceId === 'string' ? body.selectedProduceId.slice(0, 64) : '';
     const toneMode = body.toneMode === 'english' ? 'english' : 'mixed';
     const knownCatalog = Array.isArray(body.knownProduceList)
-      ? body.knownProduceList.slice(0, 30).join(', ')
-      : 'tomato, potato, onion, bhindi, green-chilli, mango, banana, apple, guava, watermelon, lemon, ginger, garlic, cucumber, spinach, bitter-gourd, bottle-gourd, brinjal, cauliflower, pomegranate, orange, melon, grapes, papaya';
+      ? body.knownProduceList.slice(0, 35).join(', ')
+      : 'tomato, potato, onion, bhindi, green-chilli, mango, banana, apple, guava, watermelon, lemon, ginger, garlic, cucumber, spinach, bitter-gourd, bottle-gourd, brinjal, cauliflower, pomegranate, orange, melon, grapes, papaya, tinde, tori';
 
     const ai = new GoogleGenAI({
       apiKey,
@@ -104,17 +104,18 @@ CRITICAL EPISTEMIC RULES:
    - "different_produce" if the user asked for e.g. Tomato but the photo shows Onion or Potato.
    - "uncertain" if blurry, too dark, obstructed, or ambiguous.
    - "not_produce" if the frame shows people, walls, receipts, or non-produce items.
-4. Use Pakistani context where appropriate (e.g., Desi vs Farmi tomato, Sindhri/Chaunsa mango, tender slim bhindi).
-5. Matched produce ID MUST be one of [${knownCatalog}] or "unknown" if not in that list.
-6. Tone mode is "${toneMode}": ${
+4. Locate the main produce item in the frame using "detectedCircle": estimate its center (centerX 0..100 from left, centerY 0..100 from top) and radiusPct (12..46, percentage of the shorter frame side) so a round border wraps tightly around that specific item. If no produce is visible, default to centerX: 50, centerY: 50, radiusPct: 24.
+5. Use Pakistani context where appropriate (e.g., Desi vs Farmi tomato, Sindhri/Chaunsa mango, tender slim bhindi, tinde, tori).
+6. Matched produce ID MUST be one of [${knownCatalog}] or "unknown" if not in that list.
+7. Tone mode is "${toneMode}": ${
       toneMode === 'mixed'
         ? 'Write "beopariLine" in crisp, witty Pakistani Roman Urdu + English (e.g., "Rang toh mast hai, ab haath se daba kar bhi check karo!"). Keep visualObservations in clear English.'
         : 'Write "beopariLine" in crisp, witty Pakistani-English market banter.'
     }`;
 
     const userPrompt = selectedName
-      ? `The shopper selected "${selectedName}" (${selectedId}). Inspect this snapshot from their camera. Verify whether it really is ${selectedName}, describe visible surface & color cues honestly, estimate visual ripeness if clear, state what the camera cannot verify, and give one tactile test to perform.`
-      : `Open Mandi Scan: Identify what fruit or vegetable is in this snapshot (prefer Pakistani produce names and varieties if recognizable), assess only visible skin/color/surface cues honestly, state what the camera cannot verify, and give one tactile test to perform.`;
+      ? `The shopper selected "${selectedName}" (${selectedId}). Inspect this snapshot from their camera. Verify whether it really is ${selectedName}, return tight detectedCircle coordinates around the main item, describe visible surface & color cues honestly, estimate visual ripeness if clear, state what the camera cannot verify, and give one tactile test to perform.`
+      : `Open Mandi Scan: Identify what fruit or vegetable is in this snapshot (prefer Pakistani produce names and varieties if recognizable), return tight detectedCircle coordinates around the main item, assess only visible skin/color/surface cues honestly, state what the camera cannot verify, and give one tactile test to perform.`;
 
     const responseSchema = {
       type: Type.OBJECT,
@@ -165,6 +166,24 @@ CRITICAL EPISTEMIC RULES:
           type: Type.STRING,
           description: 'Short 1-sentence street-smart Beopari remark matching requested tone',
         },
+        detectedCircle: {
+          type: Type.OBJECT,
+          properties: {
+            centerX: {
+              type: Type.INTEGER,
+              description: 'Horizontal center percentage 0 to 100 from left edge',
+            },
+            centerY: {
+              type: Type.INTEGER,
+              description: 'Vertical center percentage 0 to 100 from top edge',
+            },
+            radiusPct: {
+              type: Type.INTEGER,
+              description: 'Circle radius as percentage 12 to 46 of shorter image edge',
+            },
+          },
+          required: ['centerX', 'centerY', 'radiusPct'],
+        },
       },
       required: [
         'matchStatus',
@@ -178,6 +197,7 @@ CRITICAL EPISTEMIC RULES:
         'cannotVerifyByCamera',
         'actionableTouchPrompt',
         'beopariLine',
+        'detectedCircle',
       ],
     };
 

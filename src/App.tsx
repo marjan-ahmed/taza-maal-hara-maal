@@ -24,6 +24,7 @@ type AppTab = 'home' | 'explore' | 'scanner' | 'tips' | 'checklist' | 'detail';
 export default function App() {
   const [deviceId] = useState<string>(() => getDeviceId());
   const [activeTab, setActiveTab] = useState<AppTab>('home');
+  const [previousTab, setPreviousTab] = useState<AppTab>('home');
   const [selectedProduce, setSelectedProduce] = useState<ProduceItem | undefined>(undefined);
   const [scannerTarget, setScannerTarget] = useState<ProduceItem | undefined>(undefined);
 
@@ -130,6 +131,9 @@ export default function App() {
   };
 
   const openScanner = (item?: ProduceItem) => {
+    if (activeTab !== 'scanner') {
+      setPreviousTab(activeTab);
+    }
     setScannerTarget(item);
     setActiveTab('scanner');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -246,6 +250,7 @@ export default function App() {
               initialProduce={scannerTarget}
               toneMode={toneMode}
               onOpenProduceGuide={openProduceDetail}
+              onClose={() => setActiveTab(previousTab === 'scanner' ? 'home' : previousTab)}
             />
           )}
 
