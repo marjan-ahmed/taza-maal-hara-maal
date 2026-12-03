@@ -52,6 +52,7 @@ export interface DetectedCircle {
   centerX: number;
   centerY: number;
   radiusPct: number;
+  reason?: string;
 }
 
 export interface InspectionResult {
@@ -66,6 +67,7 @@ export interface InspectionResult {
   cannotVerifyByCamera: string[];
   actionableTouchPrompt: string;
   beopariLine: string;
+  detectedCircles?: DetectedCircle[];
   detectedCircle?: DetectedCircle;
 }
 

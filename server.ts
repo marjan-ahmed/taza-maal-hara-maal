@@ -94,23 +94,28 @@ async function startServer() {
 CRITICAL EPISTEMIC RULES:
 1. NEVER claim to know taste, sweetness, juiciness, aroma, hollowness, or physical softness/firmness from a photograph. Only describe what is visually observable (skin color, sheen, spots, wrinkles, bruising, cracks, stem condition, visible size/shape).
 2. Always list the key physical checks the camera CANNOT verify in "cannotVerifyByCamera" and give 1 specific hands-on test in "actionableTouchPrompt".
-3. Distinguish identification from quality: if the user selected "${selectedName || 'open scan mode'}" (id: "${selectedId || 'none'}"), check whether the photo actually shows that produce. Set matchStatus to:
-   - "confirmed" if it clearly matches the selected produce (or if open scan mode clearly sees a fruit/vegetable).
+3. Distinguish identification from quality: if the user selected "${selectedName || 'open scan mode'}" (id: "${selectedId || 'none'}"), check whether the photo shows that produce. Set matchStatus to:
+   - "confirmed" if the matching produce is visible (or if open scan mode clearly sees fruits/vegetables).
    - "different_produce" if the user asked for e.g. Tomato but the photo shows Onion or Potato.
    - "uncertain" if blurry, too dark, obstructed, or ambiguous.
    - "not_produce" if the frame shows people, walls, receipts, or non-produce items.
-4. Locate the main produce item in the frame using "detectedCircle": estimate its center (centerX 0..100 from left, centerY 0..100 from top) and radiusPct (12..46, percentage of the shorter frame side) so a round border wraps tightly around that specific item. If no produce is visible, default to centerX: 50, centerY: 50, radiusPct: 24.
-5. Use Pakistani context where appropriate (e.g., Desi vs Farmi tomato, Sindhri/Chaunsa mango, tender slim bhindi, tinde, tori).
+4. MULTI-ITEM CART SELECTION ("detectedCircles"): Scan the ENTIRE frame (a cart/thela/pile may have many pieces scattered everywhere, not in the center). Find EVERY visible individual piece of the confirmed produce that visually looks GOOD/FRESH (clean skin, good color, no obvious rot/bruises/sprouts/mold) — up to 8 best picks across the frame. For each good piece, return:
+   - "centerX": integer 4..96 (% from left edge of that specific item)
+   - "centerY": integer 8..92 (% from top edge of that specific item)
+   - "radiusPct": integer 6..32 (% of shorter image side tightly wrapping that single piece — smaller 6-12% when many items fill a cart, larger 15-30% for close-ups)
+   - "reason": 2-4 words explaining why it looks visually good (e.g., "Clean glossy skin", "Dry tight neck", "Even red color")
+   If matchStatus is NOT "confirmed", or if NO pieces look visibly good, return an empty array [].
+5. Use Pakistani context where appropriate (e.g., Desi vs Farmi tomato, Sindhri/Chaunsa mango, tender slim bhindi, Sindhi laal pyaaz, tinde, tori).
 6. Matched produce ID MUST be one of [${knownCatalog}] or "unknown" if not in that list.
 7. Tone mode is "${toneMode}": ${
       toneMode === 'mixed'
-        ? 'Write "beopariLine" in crisp, witty Pakistani Roman Urdu + English (e.g., "Rang toh mast hai, ab haath se daba kar bhi check karo!"). Keep visualObservations in clear English.'
+        ? 'Write "beopariLine" in crisp, witty Pakistani Roman Urdu + English (e.g., "Yeh hari circle wale daane zabardast lag rahe hain, ab haath se check karo!"). Keep visualObservations in clear English.'
         : 'Write "beopariLine" in crisp, witty Pakistani-English market banter.'
     }`;
 
     const userPrompt = selectedName
-      ? `The shopper selected "${selectedName}" (${selectedId}). Inspect this snapshot from their camera. Verify whether it really is ${selectedName}, return tight detectedCircle coordinates around the main item, describe visible surface & color cues honestly, estimate visual ripeness if clear, state what the camera cannot verify, and give one tactile test to perform.`
-      : `Open Mandi Scan: Identify what fruit or vegetable is in this snapshot (prefer Pakistani produce names and varieties if recognizable), return tight detectedCircle coordinates around the main item, assess only visible skin/color/surface cues honestly, state what the camera cannot verify, and give one tactile test to perform.`;
+      ? `The shopper selected "${selectedName}" (${selectedId}) and pointed at a cart or pile. Scan the whole image, verify whether ${selectedName} is present, find all individual pieces that visually look good/fresh and circle each one in "detectedCircles", state what the camera cannot verify, and give one tactile test to perform.`
+      : `Open Mandi Scan: Scan the whole cart or pile, identify the fruit or vegetable shown (prefer Pakistani produce names/varieties), find all individual pieces that visually look good/fresh and circle each one in "detectedCircles", state what the camera cannot verify, and give one tactile test to perform.`;
 
     const extractJsonObject = (text: string) => {
       const stripped = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
@@ -138,7 +143,9 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
   "cannotVerifyByCamera": ["2 to 3 non-visual checks"],
   "actionableTouchPrompt": "1 hands-on test",
   "beopariLine": "1 witty street-smart line",
-  "detectedCircle": { "centerX": 0-100, "centerY": 0-100, "radiusPct": 12-46 }
+  "detectedCircles": [
+    { "centerX": 4-96, "centerY": 8-92, "radiusPct": 6-32, "reason": "2-4 word visual cue" }
+  ]
 }`;
 
       const apiRes = await fetch('https://api.anthropic.com/v1/messages', {
@@ -150,7 +157,7 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
         },
         body: JSON.stringify({
           model,
-          max_tokens: 750,
+          max_tokens: 950,
           system: systemInstruction,
           messages: [
             {
@@ -210,7 +217,7 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
           },
           detectedProduceName: {
             type: Type.STRING,
-            description: 'Plain name of detected produce, e.g. Tomato (Tamatar) or Unclear Object',
+            description: 'Plain name of detected produce, e.g. Tomato (Tamatar) or Onion (Pyaaz)',
           },
           matchedProduceId: {
             type: Type.STRING,
@@ -250,23 +257,31 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
             type: Type.STRING,
             description: 'Short 1-sentence street-smart Beopari remark matching requested tone',
           },
-          detectedCircle: {
-            type: Type.OBJECT,
-            properties: {
-              centerX: {
-                type: Type.INTEGER,
-                description: 'Horizontal center percentage 0 to 100 from left edge',
+          detectedCircles: {
+            type: Type.ARRAY,
+            description: 'Up to 8 individual pieces across the frame that visually look good/fresh',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                centerX: {
+                  type: Type.INTEGER,
+                  description: 'Horizontal center percentage 4 to 96 from left edge',
+                },
+                centerY: {
+                  type: Type.INTEGER,
+                  description: 'Vertical center percentage 8 to 92 from top edge',
+                },
+                radiusPct: {
+                  type: Type.INTEGER,
+                  description: 'Circle radius percentage 6 to 32 of shorter image edge',
+                },
+                reason: {
+                  type: Type.STRING,
+                  description: '2-4 words why this specific piece looks good',
+                },
               },
-              centerY: {
-                type: Type.INTEGER,
-                description: 'Vertical center percentage 0 to 100 from top edge',
-              },
-              radiusPct: {
-                type: Type.INTEGER,
-                description: 'Circle radius as percentage 12 to 46 of shorter image edge',
-              },
+              required: ['centerX', 'centerY', 'radiusPct', 'reason'],
             },
-            required: ['centerX', 'centerY', 'radiusPct'],
           },
         },
         required: [
@@ -281,7 +296,7 @@ Respond with ONLY a raw JSON object matching this exact structure (no markdown f
           'cannotVerifyByCamera',
           'actionableTouchPrompt',
           'beopariLine',
-          'detectedCircle',
+          'detectedCircles',
         ],
       };
 

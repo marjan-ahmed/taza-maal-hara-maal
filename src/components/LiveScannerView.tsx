@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import { PRODUCE_CATALOG, getProduceById } from '../data/produceCatalog';
 import { logScanRecord, updateScanFeedback } from '../lib/firebase';
-import type { InspectionResult, ProduceItem, ToneMode } from '../types/produce';
+import type { DetectedCircle, InspectionResult, ProduceItem, ToneMode } from '../types/produce';
 
 interface LiveScannerViewProps {
   deviceId: string;
@@ -44,14 +44,13 @@ const SCENE_SHIFT_MAD_THRESHOLD = 16.5;
 const LIVE_COOLDOWN_MS = 3200;
 
 function computeCirclePosition(
-  result: InspectionResult,
+  circle: DetectedCircle,
   geom: MediaGeometry
 ): { left: number; top: number; radius: number } {
   const { vw, vh, mediaW, mediaH, mode } = geom;
-  const circle = result.detectedCircle || { centerX: 50, centerY: 50, radiusPct: 24 };
-  const cxPct = Math.min(88, Math.max(12, circle.centerX));
-  const cyPct = Math.min(84, Math.max(16, circle.centerY));
-  const rPct = Math.min(44, Math.max(12, circle.radiusPct));
+  const cxPct = Math.min(96, Math.max(4, circle.centerX));
+  const cyPct = Math.min(92, Math.max(8, circle.centerY));
+  const rPct = Math.min(34, Math.max(6, circle.radiusPct));
 
   if (vw <= 0 || vh <= 0 || mediaW <= 0 || mediaH <= 0) {
     const fallbackBase = Math.min(vw || 360, vh || 640);
@@ -72,9 +71,9 @@ function computeCirclePosition(
   const rawY = oy + (cyPct / 100) * rh;
   const rawRadius = (rPct / 100) * Math.min(rw, rh);
 
-  const clampedRadius = Math.min(Math.min(vw, vh) * 0.4, Math.max(54, rawRadius));
-  const left = Math.min(vw - clampedRadius - 12, Math.max(clampedRadius + 12, rawX));
-  const top = Math.min(vh - clampedRadius - 96, Math.max(clampedRadius + 76, rawY));
+  const clampedRadius = Math.min(Math.min(vw, vh) * 0.34, Math.max(26, rawRadius));
+  const left = Math.min(vw - clampedRadius - 10, Math.max(clampedRadius + 10, rawX));
+  const top = Math.min(vh - clampedRadius - 90, Math.max(clampedRadius + 68, rawY));
 
   return { left, top, radius: clampedRadius };
 }
@@ -484,33 +483,24 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
       ? getProduceById(result.matchedProduceId)
       : undefined;
 
+  const goodCirclesRaw: DetectedCircle[] =
+    result && result.matchStatus === 'confirmed'
+      ? result.detectedCircles && result.detectedCircles.length > 0
+        ? result.detectedCircles
+        : result.detectedCircle && result.visualQualityBadge !== 'visible_damage'
+        ? [result.detectedCircle]
+        : []
+      : [];
+
+  const positionedGoodCircles = goodCirclesRaw.map((c) => ({
+    ...computeCirclePosition(c, geometry),
+    reason: c.reason,
+  }));
+
   const isCorrectItem =
     Boolean(result) &&
     result!.matchStatus === 'confirmed' &&
-    result!.visualQualityBadge !== 'visible_damage' &&
-    result!.visualQualityBadge !== 'unclear';
-
-  const circlePos = result ? computeCirclePosition(result, geometry) : null;
-
-  const borderColor = isCorrectItem
-    ? '#22C55E'
-    : result?.matchStatus === 'different_produce'
-    ? '#F59E0B'
-    : '#EF4444';
-
-  const circleLabel = result
-    ? isCorrectItem
-      ? `✓ ${matchedGuide ? `${matchedGuide.nameEn} · ${matchedGuide.nameRomanUrdu}` : result.detectedProduceName}`
-      : result.matchStatus === 'different_produce'
-      ? `Spotted: ${result.detectedProduceName}`
-      : result.visualQualityBadge === 'visible_damage'
-      ? 'Visible Damage — Check Another'
-      : 'Unclear View'
-    : '';
-
-  const reticleRadius = 82;
-  const reticleCircumference = 2 * Math.PI * reticleRadius;
-  const reticleDashOffset = reticleCircumference - (steadyProgress / 100) * reticleCircumference;
+    positionedGoodCircles.length > 0;
 
   return (
     <div
@@ -571,7 +561,7 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
                 Full-Screen Live Mandi Scanner
               </h1>
               <p className="text-sm text-[#D6D0C4] leading-relaxed">
-                Point your rear camera at tomatoes, bhindi, or mangoes. When the item matches, a live green round border locks onto it.
+                Point your rear camera at a cart or pile of onions, tomatoes, or mangoes. All fresh, good-looking pieces are automatically circled in green.
               </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-3 justify-center">
@@ -730,91 +720,60 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
         </div>
       </header>
 
-      {/* Center Steady Aiming Reticle (Before Detection / Uncertain) */}
-      {(cameraState === 'live' || cameraState === 'fallback_image') &&
-        (!result || result.matchStatus === 'not_produce' || result.matchStatus === 'uncertain') && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
-            <div className="relative flex flex-col items-center justify-center">
-              <svg width="200" height="200" viewBox="0 0 200 200" className="drop-shadow-lg">
-                <circle
-                  cx="100"
-                  cy="100"
-                  r={reticleRadius}
-                  fill="none"
-                  stroke={isInspecting ? '#22C55E' : steadyProgress > 15 ? '#F5B027' : '#FFFFFF'}
-                  strokeWidth={isInspecting ? 3.5 : 2.5}
-                  strokeDasharray={isInspecting ? 'none' : '8 6'}
-                  opacity={0.9}
-                />
-                {cameraState === 'live' && !isInspecting && steadyProgress > 0 && (
-                  <circle
-                    cx="100"
-                    cy="100"
-                    r={reticleRadius}
-                    fill="none"
-                    stroke="#22C55E"
-                    strokeWidth="4.5"
-                    strokeLinecap="round"
-                    strokeDasharray={reticleCircumference}
-                    strokeDashoffset={reticleDashOffset}
-                    transform="rotate(-90 100 100)"
-                  />
-                )}
-              </svg>
-              <span className="mt-2 px-3 py-1 rounded-lg bg-black/65 text-xs font-medium text-white">
+      {/* Subtle Open Full-Cart Corner Brackets (No Center Circle) */}
+      {(cameraState === 'live' || cameraState === 'fallback_image') && (
+        <div className="pointer-events-none absolute inset-x-4 top-16 bottom-28 z-10">
+          <span className="absolute top-0 left-0 w-6 h-6 border-t-2 border-l-2 border-white/45 rounded-tl-lg" />
+          <span className="absolute top-0 right-0 w-6 h-6 border-t-2 border-r-2 border-white/45 rounded-tr-lg" />
+          <span className="absolute bottom-0 left-0 w-6 h-6 border-b-2 border-l-2 border-white/45 rounded-bl-lg" />
+          <span className="absolute bottom-0 right-0 w-6 h-6 border-b-2 border-r-2 border-white/45 rounded-br-lg" />
+
+          {(!result || isInspecting) && (
+            <div className="flex justify-center pt-1">
+              <span className="px-3 py-1 rounded-lg bg-black/65 text-xs font-medium text-white border border-white/10">
                 {isInspecting
-                  ? 'Checking produce...'
+                  ? 'Scanning entire cart for good picks…'
                   : selectedProduce
-                  ? `Point at ${selectedProduce.nameEn} (${selectedProduce.nameRomanUrdu})`
+                  ? `Point at ${selectedProduce.nameEn} (${selectedProduce.nameRomanUrdu}) pile`
                   : steadyProgress > 20
-                  ? `Hold steady (${steadyProgress}%)`
-                  : 'Center produce in ring'}
+                  ? `Scanning steady frame (${steadyProgress}%)`
+                  : 'Point camera across the sabzi cart'}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Multi-Item Live Green Round Borders Around Every Good Piece in the Cart */}
+      {(cameraState === 'live' || cameraState === 'fallback_image') &&
+        positionedGoodCircles.map((circle, idx) => (
+          <div
+            key={`${circle.left}-${circle.top}-${idx}`}
+            className="pointer-events-none fixed z-20 transition-all duration-300 ease-out"
+            style={{
+              left: `${circle.left - circle.radius}px`,
+              top: `${circle.top - circle.radius}px`,
+              width: `${circle.radius * 2}px`,
+              height: `${circle.radius * 2}px`,
+            }}
+          >
+            <div
+              className="w-full h-full rounded-full"
+              style={{
+                border: '3.5px solid #22C55E',
+                boxShadow:
+                  '0 0 0 4px rgba(34, 197, 94, 0.22), 0 0 22px rgba(34, 197, 94, 0.6), inset 0 0 12px rgba(34, 197, 94, 0.14)',
+              }}
+            />
+            <div className="absolute -top-6 left-1/2 -translate-x-1/2 whitespace-nowrap">
+              <span className="px-2 py-0.5 rounded-md bg-[#157A42] text-white text-[11px] font-semibold shadow-md">
+                {positionedGoodCircles.length <= 3 && circle.reason
+                  ? `✓ ${circle.reason}`
+                  : `✓ #${idx + 1}`}
               </span>
             </div>
           </div>
-        )}
-
-      {/* Live Green / Amber / Red Round Border Around Detected Item */}
-      {(cameraState === 'live' || cameraState === 'fallback_image') &&
-        result &&
-        circlePos &&
-        result.matchStatus !== 'not_produce' &&
-        result.matchStatus !== 'uncertain' && (
-          <div
-            className="pointer-events-none fixed z-20 transition-all duration-300 ease-out"
-            style={{
-              left: `${circlePos.left - circlePos.radius}px`,
-              top: `${circlePos.top - circlePos.radius}px`,
-              width: `${circlePos.radius * 2}px`,
-              height: `${circlePos.radius * 2}px`,
-            }}
-          >
-            {/* Outer Round Border */}
-            <div
-              className="w-full h-full rounded-full transition-all duration-300"
-              style={{
-                border: `4px solid ${borderColor}`,
-                boxShadow: isCorrectItem
-                  ? '0 0 0 6px rgba(34, 197, 94, 0.25), 0 0 32px rgba(34, 197, 94, 0.65), inset 0 0 18px rgba(34, 197, 94, 0.18)'
-                  : `0 0 0 4px ${borderColor}33, 0 0 24px ${borderColor}66`,
-              }}
-            />
-            {/* Label Tag Perched Above the Round Border */}
-            <div className="absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap">
-              <div
-                className="px-3 py-1 rounded-lg text-xs sm:text-sm font-semibold text-white shadow-lg flex items-center gap-2"
-                style={{ backgroundColor: isCorrectItem ? '#157A42' : borderColor }}
-              >
-                <span>{circleLabel}</span>
-                {matchedGuide && isCorrectItem && (
-                  <span dir="rtl" lang="ur" className="font-urdu text-sm font-bold text-[#D9FBE6]">
-                    {matchedGuide.nameUrdu}
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
+        ))}
 
       {/* Low-Light Hint */}
       {lowLightHint && cameraState === 'live' && !result && (
@@ -851,7 +810,9 @@ export const LiveScannerView: React.FC<LiveScannerViewProps> = ({
                         }`}
                       >
                         {isCorrectItem
-                          ? 'Confirmed Match'
+                          ? `${positionedGoodCircles.length} Good Pick${positionedGoodCircles.length === 1 ? '' : 's'} Circled`
+                          : result.matchStatus === 'confirmed'
+                          ? 'No Clean Picks Found'
                           : result.matchStatus === 'different_produce'
                           ? 'Different Produce'
                           : result.matchStatus === 'not_produce'
